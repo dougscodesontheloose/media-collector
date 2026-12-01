@@ -82,13 +82,14 @@
       if (!tab?.url || !/^https?:/i.test(tab.url)) throw Error('Abra uma página para analisar.');
       pageTabId = tab.id;
       pageUrl = tab.url;
+      await globalThis.mediaCollectorVideoMinimumReady?.();
       paused = false;
       pause.textContent = 'Pausar';
       analysisId = null;
       byId('page-formats-label').hidden = true;
       activeId = crypto.randomUUID();
       busy(true);
-      connect().postMessage({action: 'page-analyze', id: activeId, url: pageUrl, audioOnly: ['mp3', 'm4a'].includes(byId('video-format').value)});
+      connect().postMessage({action: 'page-analyze', id: activeId, url: pageUrl, audioOnly: ['mp3', 'm4a'].includes(byId('video-format').value),videoMinimum:globalThis.mediaCollectorVideoMinimum?.()??500});
     } catch (error) { busy(false); status.textContent = error.message; }
   };
   download.onclick = async () => {
@@ -98,13 +99,18 @@
       if (tab?.id !== pageTabId || tab?.url !== pageUrl) throw Error('A página mudou. Analise a aba atual novamente.');
       const output = byId('video-format').value;
       if (!['mp4', 'webm', 'mp3', 'm4a'].includes(output)) throw Error('Escolha MP4, WebM, MP3 ou M4A para o auxiliar.');
+      await globalThis.mediaCollectorVideoMinimumReady?.();
+      const destinationState=await chrome.runtime.sendMessage({target:'worker',action:'destination-get'});
+      const destination=destinationState?.destination;
+      if(!destinationState?.available||destination?.mode!=='folder'||typeof destination.token!=='string'||!destination.token)
+        throw Error(`O auxiliar local não confirmou um destino persistente. Nada foi baixado. ${destinationState?.nativeError||destinationState?.error||'Escolha uma pasta com o auxiliar ou reconecte o host.'}`);
       activeId = crypto.randomUUID();
       busy(true);
       const site=new URL(pageUrl).hostname;
       const kind=['mp3','m4a'].includes(output)?'audio':'video';
       const filename=MediaCore.basename({url:pageUrl,site,kind,forceExtension:output});
-      connect().postMessage({action:'page-download',id:activeId,analysisId,url:pageUrl,formatId:formats.value,
-        output,filename,category:MediaCore.sourceFolder(site)});
+      connect().postMessage({action:'page-download',id:activeId,analysisId,url:pageUrl,formatId:formats.value,videoMinimum:globalThis.mediaCollectorVideoMinimum?.()??500,
+        destination:destination.token,output,filename,category:MediaCore.sourceFolder(site)});
     } catch (error) { busy(false); status.textContent = error.message; }
   };
   pause.onclick = () => {

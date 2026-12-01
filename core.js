@@ -73,6 +73,8 @@
     if (/(^|\.)instagram\.com$/i.test(host || '')) return 'Instagram';
     if (/(^|\.)(x\.com|twitter\.com)$/i.test(host || '')) return 'X.com';
     if (/(^|\.)reddit\.com$/i.test(host || '')) return 'Reddit';
+    if (/(^|\.)facebook\.com$/i.test(host || '')) return 'Facebook';
+    if (/(^|\.)linkedin\.com$/i.test(host || '')) return 'LinkedIn';
     return 'Web geral';
   }
   function filenamePart(value, fallback, limit) {
@@ -114,11 +116,15 @@
     if ((filter.minWidth || filter.minHeight) && (!item.width || !item.height)) return false;
     return item.width >= (Number(filter.minWidth) || 0) && item.height >= (Number(filter.minHeight) || 0);
   }
-  function webEligible(item, imageMin = 500) {
+  function webEligible(item, imageMin = 500, videoMin = 500) {
     if (item.kind === 'audio') return true;
-    const minimum = item.kind === 'image' ? imageMin : 500;
-    return (item.kind === 'image' || item.kind === 'video') &&
-      Number(item.width) > minimum && Number(item.height) > minimum;
+    const minimum = item.kind === 'image' ? imageMin : videoMin;
+    if (item.kind === 'image') return Number(item.width) >= minimum && Number(item.height) >= minimum;
+    return item.kind === 'video' && Number(item.width) > videoMin && Number(item.height) > videoMin;
+  }
+  function normalizeVideoMinimum(value) {
+    const n = Number(value);
+    return Number.isFinite(n) ? Math.min(1000, Math.max(0, Math.floor(n / 100) * 100)) : 500;
   }
   function isYouTubePreview(pageHost, source, context = '') {
     let mediaHost = '';
@@ -130,6 +136,6 @@
     const onYouTube = /(^|\.)youtube\.com$/i.test(String(pageHost || '').toLowerCase());
     return videoLink || (playerCard && onYouTube);
   }
-  root.MediaCore = {absolute, candidates, bestSource, responsiveCandidates, imageExtension, key, clean, extension, sourceFolder, basename, filename, visible, webEligible, isYouTubePreview};
+  root.MediaCore = {absolute, candidates, bestSource, responsiveCandidates, imageExtension, key, clean, extension, sourceFolder, basename, filename, visible, webEligible, normalizeVideoMinimum, isYouTubePreview};
   if (typeof module !== 'undefined') module.exports = root.MediaCore;
 })(globalThis);

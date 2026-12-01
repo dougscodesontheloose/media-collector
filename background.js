@@ -19,7 +19,7 @@ chrome.runtime.onConnect?.addListener(port=>{
   chrome.tabs.sendMessage(id,{target:'collector',action:'web-overlay-settings',...current,enabled:!!current}).catch(()=>{});
  }
  port.onMessage.addListener(message=>{
-  if(!Number.isInteger(message?.tabId)||![0,100,200,400,600,800,1000,1001].includes(message.minimum))return;
+  if(!Number.isInteger(message?.tabId)||![0,100,200,300,400,500,600,700,800,900,1000,1001].includes(message.minimum))return;
   const previous=activeTab;activeTab=message.tabId;
   const validDimension=n=>Number.isFinite(n)&&n>=0?n:0;
   overlayPorts.set(port,{tabId:activeTab,enabled:message.enabled===true,minimum:message.minimum,minWidth:validDimension(message.minWidth),minHeight:validDimension(message.minHeight),includeInterface:message.includeInterface===true,originals:Array.isArray(message.originals)?message.originals.slice(0,200):[]});
@@ -136,7 +136,35 @@ function refreshMediaBadge(tabId){
   observed?'Media Collector · fonte de mídia observada':'Media Collector'}).catch(()=>{});
 }
 const err=e=>e?.message||String(e||'Erro desconhecido');
+const safeNativeDiagnostic=value=>err(value)
+ .replace(/(?:https?|file|chrome-extension):\/\/[^\s]+/gi,'[endereço omitido]')
+ .replace(/(?:\/(?:Users|home|private|tmp|var)\/)[^\s,;]+/g,'[caminho omitido]')
+ .replace(/[A-Z]:\\[^\s,;]+/gi,'[caminho omitido]')
+ .replace(/\b(token|secret|password|signature)=([^\s&]+)/gi,'$1=[redigido]')
+ .replace(/\s+/g,' ').trim().slice(0,400)||'Falha de conexão com o auxiliar local.';
 const sessionKey=id=>`detect:${id}`;
+async function currentVideoMinimum(){
+ const settings=await chrome.storage.local.get('webVideoMinimum');
+ return MediaCore.normalizeVideoMinimum(settings.webVideoMinimum);
+}
+async function verifyEnqueuedVideoSizes(items,req,sender){
+ const minimum=await currentVideoMinimum(),tabId=sender.tab?.id??(Number.isInteger(req.tabId)?req.tabId:null);
+ const result=[];
+ for(const item of items){
+  if(item?.kind!=='video'){result.push(item);continue;}
+  let dimensions={width:Number(item.width),height:Number(item.height)};
+  if(!Number.isFinite(dimensions.width)||dimensions.width<=0||!Number.isFinite(dimensions.height)||dimensions.height<=0){
+   const frameId=Number.isInteger(item.frameId)?item.frameId:Number.isInteger(sender.frameId)?sender.frameId:0;
+   if(!Number.isInteger(tabId)||!MediaCore.absolute(item.url))
+    throw Error('Dimensões do vídeo não verificadas. Abra a lateral, use “Verificar fonte” e tente novamente.');
+   dimensions=await contextVideoDimensions(tabId,frameId,MediaCore.absolute(item.url));
+  }
+  if(dimensions.width<=minimum||dimensions.height<=minimum)
+   throw Error(`Vídeo com ${dimensions.width} × ${dimensions.height} px abaixo do limite global de ${minimum} × ${minimum} px.`);
+  result.push({...item,width:dimensions.width,height:dimensions.height,videoMinimum:minimum});
+ }
+ return result;
+}
 async function remember(detail,format){
  if(detail.tabId<0||!format)return;
  const key=sessionKey(detail.tabId),data=await chrome.storage.session.get(key),list=data[key]||[];
@@ -229,13 +257,7 @@ async function persistentDestination(){
  const settings=await chrome.storage.local.get([destinationPreferenceKey,'destinationBrowser']);
  const saved=savedDestination(settings);
  if(saved?.mode==='folder')return saved;
- if(saved?.mode==='browser'){
-  try{
-   const destination=await directDownloadsDestination();
-   await chrome.storage.local.set({[destinationPreferenceKey]:destination,destinationBrowser:false});
-   return destination;
-  }catch{return saved;}
- }
+ if(saved?.mode==='browser')return saved;
  try{
   const result=await nativeRequest('destination-get');
   if(result?.destination){
@@ -244,21 +266,15 @@ async function persistentDestination(){
    return destination;
   }
  }catch(error){
-  // Older installs wrote false when a custom destination was selected. Never
-  // silently redirect that explicit preference to the browser Downloads folder.
-  if(settings.destinationBrowser===false)
-   throw Error('O auxiliar local está indisponível para o destino configurado. Reinstale ou reconecte o auxiliar, ou escolha Downloads do navegador no painel.');
+  // Do not silently substitute browser Downloads or its per-file prompt for
+  // the local folder when no persistent destination is available.
+  throw Error(`Auxiliar local indisponível; nenhum destino foi alterado. Reconecte o host ${nativeHost} para a extensão ${chrome.runtime.id}, ou escolha explicitamente o destino do navegador no painel. ${safeNativeDiagnostic(error)}`);
  }
- // This is only the fallback when there is no saved destination preference.
- // Keep it non-explicit so the user can still opt into local processing for
- // this queue; an explicitly selected browser destination is stored above.
- const destination={mode:'browser'};
- await chrome.storage.local.set({[destinationPreferenceKey]:destination});
- return destination;
+ throw Error(`O auxiliar ${nativeHost} não informou um destino persistente. Nenhum download foi redirecionado; escolha uma pasta ou uma alternativa explícita no painel.`);
 }
 async function destinationFor(req, sender) {
  const fromPanel = sender.url?.startsWith(chrome.runtime.getURL(''));
- if (fromPanel && req.destination?.mode === 'browser') return {mode:'browser',explicit:true};
+ if (fromPanel && req.destination?.mode === 'browser'&&req.destination.explicit===true) return {mode:'browser',explicit:true};
  if (fromPanel && req.destination?.mode === 'ask') return {mode:'ask'};
  if (fromPanel && req.destination?.mode === 'folder' && typeof req.destination.token === 'string') return req.destination;
  return persistentDestination();
@@ -376,7 +392,12 @@ async function reconcileNativeStream(job){
   const message=result.status==='interrupted'?'A transferência foi interrompida antes de concluir. Tente novamente.':result.status==='cancelled'?'A transferência foi cancelada.':detail||'O auxiliar informou falha na gravação.';
   job.failed++;job.errors.push(message);await recordTransfer(current.item,result.status==='cancelled'?'cancelled':'failed',{downloadId:null,filename:null,error:message});job.current=null;await release(current);if(job.status==='running')await pump(job);else await save(job);return;
  }
- current.streamPending=true;current.streamStatus=result.status==='processing'?'processing':'unknown';current.phase=result.status==='processing'?'Aguardando confirmação do auxiliar':'Resultado não confirmado; verifique o destino. Você pode encerrar a fila.';await save(job);
+ current.streamPending=true;current.streamStatus=result.status==='processing'?'processing':'unknown';
+ if(result.status==='unknown'){
+  job.status='paused';
+  current.phase='Resultado não confirmado. Verifique o destino antes de tentar novamente; a fila ficará pausada para evitar duplicação.';
+ }else current.phase='Aguardando confirmação do auxiliar';
+ await save(job);
 }
 async function fetchDirectForStream(url,signal){
  const fetchController=new AbortController();let timer;
@@ -418,6 +439,8 @@ function startNativeDirect(job, filename, sourceUrl=job.current.item.url, proces
     if(!control.started&&!controller.signal.aborted){
      j.current.stream=false;j.current.awaitingBrowserFallback=true;
      j.current.fallbackUrl=sourceUrl;
+    j.current.fallbackCanBrowser=processed||item.kind==='image'||item.format==='direct';
+    j.current.fallbackCanStage=!!chrome.runtime.sendNativeMessage;
      j.current.fallbackError=redactTransferError(err(error));
      j.current.phase='Transferência direta indisponível. Escolha como continuar.';
      j.status='paused';await save(j);return;
@@ -503,6 +526,13 @@ async function pump(job){if(job.status!=='running'||job.current){await save(job)
   if(!isMedia(item)){job.items.splice(index,1);job.total=job.items.length;continue;}
   job.next++;
   try{
+   if(stageId&&!chrome.runtime.connectNative&&!chrome.runtime.sendNativeMessage){
+    job.current={item,index,stageId,direct:item.format==='direct',awaitingBrowserFallback:true,
+     fallbackCanBrowser:item.kind==='image'||item.format==='direct',fallbackCanStage:false,fallbackUrl:item.url,
+     fallbackError:'O auxiliar local não está disponível para gravar no destino escolhido.',
+     phase:'Destino escolhido indisponível. Escolha como continuar.'};
+    job.status='paused';await save(job);return;
+   }
    if(item.kind==='video'||item.kind==='audio'){
     const directVideo=item.kind==='video'&&item.mp4Direct&&item.format==='direct'&&['mp4','original'].includes(item.output)&&!item.useNative;
     const directAudio=item.kind==='audio'&&item.format==='direct'&&item.output==='audio-original'&&!item.useNative;
@@ -529,7 +559,19 @@ async function pump(job){if(job.status!=='running'||job.current){await save(job)
      await save(job);await ensureProcessor();
      const resolved=await processor({action:'native-resolve',item});
      if(resolved?.error||!resolved?.tracks?.length)throw Error(resolved?.error||'Faixas indisponíveis.');
-     const port=chrome.runtime.connectNative('com.media_collector.processor');nativePort=port;
+     let port;
+     try{port=chrome.runtime.connectNative('com.media_collector.processor');nativePort=port;}
+     catch(error){
+      if(item.destination?.mode==='folder'){
+       job.current={item,index,stageId,direct:item.format==='direct'&&item.mp4Direct===true&&['mp4','original'].includes(item.output),
+        awaitingBrowserFallback:true,fallbackCanStage:false,
+        fallbackCanBrowser:item.kind==='image'||item.format==='direct'&&item.mp4Direct===true&&['mp4','original'].includes(item.output),
+        fallbackUrl:item.url,fallbackError:'O auxiliar local não pôde iniciar o processamento no destino selecionado.',
+        phase:'Destino escolhido indisponível. Escolha como continuar.'};
+       job.status='paused';await save(job);return;
+      }
+      throw error;
+     }
      port.onMessage.addListener(event=>serial(async()=>{
       const {job:currentJob}=await get();if(!currentJob?.current?.native||currentJob.current.token!==token||event.id!==token)return;
       if(event.event==='progress'){Object.assign(currentJob.current,{phase:event.phase,completed:event.completed,total:event.total});await save(currentJob);}
@@ -566,6 +608,11 @@ async function saveProcessed(job,blobUrl){
  try{
   const filename=MediaCore.filename({...current.item,forceExtension:current.extension},current.index);
   delete current.blobUrl;
+  if(current.stageId&&current.item.destination?.mode==='folder'&&!chrome.runtime.connectNative&&!chrome.runtime.sendNativeMessage){
+   current.awaitingBrowserFallback=true;current.fallbackCanBrowser=true;current.fallbackCanStage=false;current.fallbackUrl=blobUrl;
+   current.fallbackError='O auxiliar local não está disponível para gravar no destino escolhido.';
+   current.phase='Destino escolhido indisponível. Escolha como continuar.';job.status='paused';await save(job);return;
+  }
   if(current.stageId && current.item.destination?.mode==='folder' && typeof fetch==='function' && chrome.runtime.connectNative){
    current.stream=true;current.streamOwner=workerInstance;current.phase='Preparando transferência local';await save(job);startNativeDirect(job,filename,blobUrl,true);return;
   }
@@ -597,14 +644,15 @@ function newMedia(req,history,seen=new Set(),destination={mode:'browser'}){
  return selected;
 }
 async function handle(req,sender){
- if(['destination-get','destination-choose','destination-browser','destination-downloads','destination-reveal','destination-retry','browser-fallback-confirm','ignore-fallback-item'].includes(req.action)){
+ if(req.action==='video-threshold-get')return {videoMinimum:await currentVideoMinimum()};
+ if(['destination-get','destination-choose','destination-browser','destination-downloads','destination-reveal','destination-retry','browser-fallback-confirm','browser-save-as-confirm','ignore-fallback-item'].includes(req.action)){
   if(!sender.url?.startsWith(chrome.runtime.getURL('')))throw Error('Abra o painel para alterar o destino.');
   if(req.action==='destination-get'){
-   let destination,errorMessage;
-   try{destination=await persistentDestination();}catch(error){errorMessage=err(error);}
+   let destination,errorMessage,nativeError;
+   try{destination=await persistentDestination();}catch(error){errorMessage=safeNativeDiagnostic(error);}
    let available=false;
-   try{await nativeRequest('destination-get');available=true;}catch{}
-   return {available,destination:destination||null,error:errorMessage};
+   try{await nativeRequest('destination-get');available=true;}catch(error){nativeError=safeNativeDiagnostic(error);}
+   return {available,destination:destination||null,error:errorMessage,nativeError,extensionId:chrome.runtime.id,nativeHost};
   }
   if(req.action==='destination-choose'){
    const chosen=await nativeRequest('destination-choose',{remember:req.remember===true});
@@ -628,9 +676,9 @@ async function handle(req,sender){
   }
   if(req.action==='destination-browser'){
    if(typeof req.enabled!=='boolean')throw Error('Escolha um destino válido.');
-   if(req.enabled){const destination=await directDownloadsDestination();await chrome.storage.local.set({[destinationPreferenceKey]:destination,destinationBrowser:false});return {destination};}
+   if(req.enabled){const destination={mode:'browser',explicit:true};await chrome.storage.local.set({[destinationPreferenceKey]:destination,destinationBrowser:true});return {destination};}
    const settings=await chrome.storage.local.get([destinationPreferenceKey]);
-   if(settings[destinationPreferenceKey]?.isDownloads===true)await chrome.storage.local.remove(destinationPreferenceKey);
+   if(settings[destinationPreferenceKey]?.mode==='browser')await chrome.storage.local.remove(destinationPreferenceKey);
    await chrome.storage.local.set({destinationBrowser:false});
    return {ok:true};
   }
@@ -645,8 +693,9 @@ async function handle(req,sender){
    const {job:currentJob}=await get();
    if(!currentJob||currentJob.status!=='paused'||!currentJob.current?.awaitingBrowserFallback)throw Error('Não há um item aguardando confirmação de fallback.');
    const current=currentJob.current,url=current.fallbackUrl||current.item.url;
+   if(current.fallbackCanStage===false)throw Error('O auxiliar não está disponível para publicar no destino escolhido. Use a opção de salvamento pelo navegador ou ignore o item.');
    current.awaitingBrowserFallback=false;delete current.fallbackUrl;delete current.fallbackError;
-   current.phase='Preparando download pelo navegador';currentJob.status='running';await save(currentJob);
+   current.phase='Transferindo pelo navegador para publicação no destino selecionado';currentJob.status='running';await save(currentJob);
    try{
     const filename=MediaCore.filename(current.item,current.index);
     await launchBrowserDownload(currentJob,filename,url,current.direct===true);
@@ -658,6 +707,22 @@ async function handle(req,sender){
     return {error:message};
    }
   }
+ if(req.action==='browser-save-as-confirm'){
+  const {job:currentJob}=await get();
+  if(!currentJob||currentJob.status!=='paused'||!currentJob.current?.awaitingBrowserFallback)throw Error('Não há um item aguardando escolha de destino.');
+  const current=currentJob.current,url=current.fallbackUrl||current.item.url;
+  if(current.fallbackCanBrowser===false)throw Error('Esta mídia não pode ser salva pelo navegador sem alterar o formato selecionado. Reconecte o auxiliar ou ignore o item.');
+  current.awaitingBrowserFallback=false;delete current.fallbackUrl;delete current.fallbackError;
+  current.stageId=null;current.item.destination={mode:'ask',explicit:true};current.phase='Aguardando destino escolhido no navegador';currentJob.status='running';await save(currentJob);
+  try{
+   await launchBrowserDownload(currentJob,MediaCore.filename(current.item,current.index),url,current.direct===true);
+   return {ok:true};
+  }catch(error){
+   const message=redactTransferError(err(error));currentJob.failed++;currentJob.errors.push(message);
+   await recordTransfer(current.item,'failed',{downloadId:null,filename:null,error:message});
+   const active=currentJob.current;currentJob.current=null;await release(active);await pump(currentJob);return {error:message};
+  }
+ }
   if(req.action==='ignore-fallback-item'){
    const {job:currentJob}=await get();
    if(!currentJob||currentJob.status!=='paused'||!currentJob.current?.awaitingBrowserFallback)throw Error('Não há um item aguardando uma decisão.');
@@ -857,8 +922,9 @@ async function handle(req,sender){
  if(req.action==='mse-prepare'){
   const source = new URL(sender.url||sender.tab?.url||'about:blank');
   const post = new URL(req.item?.postUrl||'about:blank');
-  const socialHost = /(^|\.)(instagram\.com|x\.com|twitter\.com)$/i;
-  const permalink = /^\/(?:(?:[A-Za-z0-9_.]+\/status|i\/web\/status)\/\d+|(?:p|reels?)\/[A-Za-z0-9_-]+|stories\/[A-Za-z0-9_.]+(?:\/\d+)?)(?:\/|$)/i.test(post.pathname);
+  const socialHost = /(^|\.)(instagram\.com|x\.com|twitter\.com|facebook\.com|linkedin\.com)$/i;
+  const permalink = /^\/(?:(?:[A-Za-z0-9_.]+\/status|i\/web\/status)\/\d+|(?:p|reels?)\/[A-Za-z0-9_-]+|stories\/[A-Za-z0-9_.]+(?:\/[A-Za-z0-9_.-]+)?|(?:[^/]+\/){0,2}(?:posts|permalink|photos|videos|reel|watch|feed\/update|pulse|events)\/[^/]+|(?:story|photo|watch|permalink)\.php)(?:\/|$)/i.test(post.pathname)||
+   /[?&](?:story_fbid|fbid|v)=/i.test(post.search);
   const reelsViewer = /(^|\.)instagram\.com$/i.test(post.hostname) && /^\/reels\/?$/.test(post.pathname) && /^\/reels\/?$/.test(source.pathname);
   const allowed=(await chrome.storage.session.get(`web-capture:${sender.tab?.id}`))[`web-capture:${sender.tab?.id}`]||[];
   const genericCapture=allowed.some(frame=>frame.frameId===sender.frameId&&frame.documentId&&frame.documentId===sender.documentId)&&post.href===source.href&&/^https?:$/.test(source.protocol);
@@ -866,9 +932,17 @@ async function handle(req,sender){
    throw Error('Captura permitida para uma publicação ou Story identificado.');
   if(job&&['running','paused'].includes(job.status))throw Error('Aguarde a fila atual antes de baixar este vídeo.');
   if(!Number.isFinite(req.duration)||req.duration<=0||!Array.isArray(req.tracks)||req.tracks.length>2||!req.tracks.length||!/^video\//i.test(req.tracks[0])||(req.tracks.length===2&&!/^audio\//i.test(req.tracks[1])))throw Error('Captura de vídeo inválida.');
+  const minimum=await currentVideoMinimum(),width=Number(req.item?.width),height=Number(req.item?.height);
+  if(!Number.isFinite(width)||width<=0||!Number.isFinite(height)||height<=0)throw Error('Dimensões do vídeo não verificadas. Reabra o player e tente novamente.');
+  if(width<=minimum||height<=minimum)throw Error(`Vídeo com ${width} × ${height} px abaixo do limite global de ${minimum} × ${minimum} px.`);
   const token=crypto.randomUUID();
   const allowedOutputs=['mp4','webm','original','mp3','m4a','audio-original'];
-  const item={...req.item,kind:'video',format:'mse',output:allowedOutputs.includes(req.outputFormat)?req.outputFormat:'mp4',available:true,url:post.href,id:'mse:'+(reelsViewer||genericCapture?token:post.href)};
+  const {skip:skipIfSaved,...captureInfo}=req.item||{};
+  const legacyCaptureId='mse:'+post.href;
+  const hasPosition=Number.isSafeInteger(captureInfo.mediaPosition)&&captureInfo.mediaPosition>0&&captureInfo.mediaPosition<=99999;
+  const captureId=legacyCaptureId+(hasPosition?':'+captureInfo.mediaPosition:'');
+  const item={...captureInfo,kind:'video',format:'mse',output:allowedOutputs.includes(req.outputFormat)?req.outputFormat:'mp4',available:true,url:post.href,id:reelsViewer||genericCapture?'mse:'+token:captureId};
+  if(skipIfSaved===true&&(historyHas(data.history||{},item)||historyHas(data.history||{},{id:legacyCaptureId})))return {skipped:true};
   const pendingKey='capture-destination:'+sender.tab.id+':'+sender.documentId;
   const captureDestination=genericCapture&&(await chrome.storage.session.get(pendingKey))[pendingKey];
   item.destination=captureDestination||await destinationFor(req,sender);
@@ -876,37 +950,41 @@ async function handle(req,sender){
   job={status:'running',captureToken:token,items:[item],next:1,done:0,failed:0,errors:[],current:{token,item,index:0,stageId,phase:'Recebendo vídeo',completed:0,total:0},total:1};await save(job);
   try{await ensureProcessor();let result=await processor({action:'mse-begin',token,item,tracks:req.tracks,duration:req.duration});if(result?.error)throw Error(result.error);}catch(e){job.current=null;job.failed=1;job.status='finished';job.errors.push(err(e));await save(job);throw e;}return{token};
  }
- if(req.action==='mse-abort'){if(job?.current?.token===req.token){if(job.current.stream)return handle({...req,action:'cancel'},sender);if(job.current.id)try{await chrome.downloads.cancel(job.current.id);}catch{}await processor({action:'cancel',token:req.token}).catch(()=>{});await recordTransfer(job.current.item,'cancelled',{error:'Captura cancelada.'});job.current=null;job.status='cancelled';await save(job);}return{ok:true};}
+ if(req.action==='mse-abort'){if(job?.current?.token===req.token){if(job.current.stream)return handle({...req,action:'cancel',internalAbort:true},sender);if(job.current.id)try{await chrome.downloads.cancel(job.current.id);}catch{}await processor({action:'cancel',token:req.token}).catch(()=>{});await recordTransfer(job.current.item,'cancelled',{error:'Captura cancelada.'});job.current=null;job.status='cancelled';await save(job);}return{ok:true};}
  if(req.action==='stream-progress'){if(job?.current?.token===req.token){Object.assign(job.current,{phase:req.phase,completed:req.completed,total:req.total});await save(job);}return{ok:true};}
  if(req.action==='stream-ready'){if(job?.current?.token!==req.token||job.status==='cancelled'){await processor({action:'release',token:req.token}).catch(()=>{});return{ok:true};}job.current.extension=req.extension;job.current.inspection=req.inspection;if(job.status==='paused'){job.current.blobUrl=req.blobUrl;job.current.phase='Pronto para salvar';await save(job);}else await saveProcessed(job,req.blobUrl);return{ok:true};}
  if(req.action==='stream-error'){if(job?.current?.token===req.token){job.errors.push(req.error);job.failed++;await recordTransfer(job.current.item,'failed',{error:req.error});job.current=null;if(job.status==='running')await pump(job);else await save(job);}return{ok:true};}
  if(req.action==='enqueue'){
-  if(!job || !['running','paused'].includes(job.status))return handle({...req,action:'download'},sender);
+  const verifiedReq={...req,items:await verifyEnqueuedVideoSizes(req.items||[],req,sender)};
+  if(!job || !['running','paused'].includes(job.status))return handle({...verifiedReq,action:'download'},sender);
   const seen=new Set(job.items.flatMap(item=>[item.id,item.url+'\n'+item.output])),history=data.history||{};
-  const added=newMedia(req,history,seen,await destinationFor(req,sender));
+  const added=newMedia(verifiedReq,history,seen,await destinationFor(verifiedReq,sender));
   if(!added.length)throw Error('Estas mídias já estão na fila ou no histórico.');for(const item of added)await recordTransfer(item,'queued',{error:null,downloadId:null});job.items.push(...added);job.total=job.items.length;await save(job);if(job.status==='running'&&!job.current)await pump(job);return{ok:true,count:added.length};
  }
  if(req.action==='download'){
   if(job&&['running','paused'].includes(job.status))throw Error('Já existe uma fila ativa.');const seen=new Set(),history=data.history||{};
-  const items=newMedia(req,history,seen,await destinationFor(req,sender));
+  const verifiedReq={...req,items:await verifyEnqueuedVideoSizes(req.items||[],req,sender)};
+  const items=newMedia(verifiedReq,history,seen,await destinationFor(verifiedReq,sender));
   if(!items.length)throw Error('Não há mídias disponíveis com as opções selecionadas.');for(const item of items)await recordTransfer(item,'queued',{error:null,downloadId:null});job={status:'running',items,next:0,done:0,failed:0,errors:[],current:null,total:items.length};await save(job);await pump(job);return{ok:true};
  }
  if(!job)throw Error('Não há fila de downloads.');
   if(req.action==='pause'){
    if(job?.current?.awaitingBrowserFallback)throw Error('Escolha baixar pelo navegador ou ignorar este item antes de continuar.');
+  if(job.current?.streamPending&&job.current.streamStatus==='unknown')throw Error('Resultado nativo não confirmado. Verifique a pasta de destino; a fila ficará pausada para evitar duplicar o arquivo.');
   if(job.status==='running'&&job.current?.stream&&(job.current.streamPending||(nativeStreamControl?.stageId===job.current.stageId&&nativeStreamControl.finishing)))throw Error('O arquivo está sendo finalizado e validado; aguarde a confirmação antes de pausar.');
   if(job.status==='running'){job.status='paused';if(job.current?.stream&&nativeStreamControl?.stageId===job.current.stageId)nativeStreamControl.paused=true;else if(job.current?.native)nativePort?.postMessage({action:'pause',id:job.current.token});else if(job.current?.token&&!job.current.id)await processor({action:'pause',token:job.current.token,paused:true});else if(job.current?.id)try{await chrome.downloads.pause(job.current.id);}catch{}await save(job);}
   else if(job.status==='paused'){job.status='running';if(job.current?.blobUrl){await saveProcessed(job,job.current.blobUrl);return {ok:true};}else if(job.current?.stream&&nativeStreamControl?.stageId===job.current.stageId){nativeStreamControl.paused=false;nativeStreamControl.resume();}else if(job.current?.native)nativePort?.postMessage({action:'resume',id:job.current.token});else if(job.current?.token&&!job.current.id)await processor({action:'pause',token:job.current.token,paused:false});else if(job.current?.id)try{await chrome.downloads.resume(job.current.id);}catch{}await save(job);if(!job.current)await pump(job);}return{ok:true};
  }
  if(req.action==='cancel'){
+  const explicitUserCancel=req.internalAbort!==true&&sender.url?.startsWith(chrome.runtime.getURL('panel.html'))===true;
   if(job.current?.stream&&job.current.streamPending&&job.current.streamStatus==='unknown'){
    const current=job.current,message='Resultado da gravação não confirmado. Verifique a pasta de destino antes de tentar novamente; o arquivo pode já existir.';
-   job.status='cancelled';job.errors.push(message);job.unresolvedStreams=[...(job.unresolvedStreams||[]),{id:current.stageId,itemId:historyKey(current.item.id)}];
+   job.status='cancelled';if(explicitUserCancel)job.cancelledByUser=true;job.errors.push(message);job.unresolvedStreams=[...(job.unresolvedStreams||[]),{id:current.stageId,itemId:historyKey(current.item.id)}];
    await recordTransfer(current.item,'cancelled',{downloadId:null,filename:null,error:message});
    for(const item of job.items.slice(job.next))await recordTransfer(item,'cancelled',{error:'Fila encerrada pelo usuário.'});
    job.current=null;await release(current);await save(job);return {ok:true,warning:message};
   }
-  if(job.current?.stream&&(job.current.streamPending||(nativeStreamControl?.stageId===job.current.stageId&&nativeStreamControl.finishing)))throw Error('O arquivo está sendo finalizado e validado; aguarde a confirmação antes de cancelar.');if(['running','paused'].includes(job.status)){job.status='cancelled';let c=job.current;if(c?.browserSource)downloadFilenames.delete(c.browserSource);for(const item of job.items.slice(Math.max(0,job.next-(c?1:0))))await recordTransfer(item,'cancelled',{error:'Download cancelado.'});if(c?.id)try{await chrome.downloads.cancel(c.id);}catch{}if(c?.stream&&nativeStreamControl?.stageId===c.stageId){nativeStreamControl.controller.abort();nativeStreamControl.resume();await release(c);}else if(c?.native){nativePort?.postMessage({action:'cancel',id:c.token});nativePort?.disconnect();nativePort=null;}else if(c?.token)await processor({action:'cancel',token:c.token}).catch(()=>{});job.current=null;await save(job);}return{ok:true};}
+  if(job.current?.stream&&(job.current.streamPending||(nativeStreamControl?.stageId===job.current.stageId&&nativeStreamControl.finishing)))throw Error('O arquivo está sendo finalizado e validado; aguarde a confirmação antes de cancelar.');if(['running','paused'].includes(job.status)){job.status='cancelled';if(explicitUserCancel)job.cancelledByUser=true;let c=job.current;if(c?.browserSource)downloadFilenames.delete(c.browserSource);for(const item of job.items.slice(Math.max(0,job.next-(c?1:0))))await recordTransfer(item,'cancelled',{error:'Download cancelado.'});if(c?.id)try{await chrome.downloads.cancel(c.id);}catch{}if(c?.stream&&nativeStreamControl?.stageId===c.stageId){nativeStreamControl.controller.abort();nativeStreamControl.resume();await release(c);}else if(c?.native){nativePort?.postMessage({action:'cancel',id:c.token});nativePort?.disconnect();nativePort=null;}else if(c?.token)await processor({action:'cancel',token:c.token}).catch(()=>{});job.current=null;await save(job);}return{ok:true};}
  throw Error('Ação desconhecida.');
 }
 chrome.action.onClicked.addListener(async tab=>{if(!tab.id||!/^https?:/i.test(tab.url||''))return;const opened=chrome.sidePanel?.open?chrome.sidePanel.open({windowId:tab.windowId}).then(()=>true,()=>false):Promise.resolve(false);try{await chrome.storage.session.set({'panel-tab':tab.id});if(!await opened)await chrome.windows.create({url:chrome.runtime.getURL(`panel.html?tab=${tab.id}`),type:'popup',width:410,height:760});}catch(e){console.error('Falha ao abrir o coletor:',err(e));}});
@@ -929,6 +1007,29 @@ chrome.downloads.onDeterminingFilename?.addListener((download,suggest)=>{
 
 const imageMenu='media-collector-download-image';
 const videoMenu='media-collector-download-video';
+async function showContextVideoNotice(tabId,message){
+ const key=`context-video-notice:${tabId}`;
+ await chrome.storage.session.set({[key]:{message,updatedAt:Date.now()},'panel-tab':tabId}).catch(()=>{});
+ if(chrome.sidePanel?.open){try{await chrome.sidePanel.open({tabId});return;}catch{}}
+ try{await chrome.windows.create({url:chrome.runtime.getURL(`panel.html?tab=${tabId}`),type:'popup',width:410,height:760});}catch{}
+}
+async function contextVideoDimensions(tabId,frameId,url){
+ const frames=await chrome.scripting.executeScript({target:{tabId,frameIds:[frameId]},func:(requestedUrl)=>{
+  const absolute=value=>{try{const parsed=new URL(value,location.href);return ['http:','https:'].includes(parsed.protocol)?parsed.href:null;}catch{return null;}};
+  const matching=[...document.querySelectorAll('video')].filter(video=>{
+   const sources=[video.currentSrc,video.src,video.getAttribute('src'),...video.querySelectorAll('source[src]')].map(source=>typeof source==='string'?source:source?.src||source?.getAttribute?.('src'));
+   return sources.some(source=>absolute(source)===requestedUrl);
+  });
+  if(matching.length!==1)return null;
+  const video=matching[0],source=absolute(video.currentSrc||video.src||video.querySelector('source[src]')?.src);
+  if(source!==requestedUrl)return null;
+  return {url:source,width:Number(video.videoWidth),height:Number(video.videoHeight)};
+ },args:[url]});
+ const frame=frames.find(entry=>entry.frameId===frameId),result=frame?.result;
+ if(!result||MediaCore.absolute(result.url)!==url||!Number.isFinite(result.width)||!Number.isFinite(result.height)||result.width<=0||result.height<=0)
+  throw Error('Não foi possível confirmar as dimensões do vídeo nesta página. Abra a lateral e use “Verificar fonte” antes de baixar.');
+ return result;
+}
 chrome.runtime.onInstalled.addListener(()=>{
  chrome.contextMenus?.create({id:videoMenu,title:'Baixar vídeo com Media Collector',contexts:['video'],
   documentUrlPatterns:['http://*/*','https://*/*'],targetUrlPatterns:['http://*/*','https://*/*']},
@@ -948,7 +1049,21 @@ chrome.contextMenus?.onClicked.addListener((info,tab)=>{
   item.mp4Direct=/\.mp4$/i.test(new URL(url).pathname);
   item.association='context-menu';
  }
- serial(()=>handle({action:'enqueue',items:[item],skip:false},{})).catch(error=>console.error(err(error)));
+ serial(async()=>{
+  if(item.kind==='video'){
+   try{
+    if(!Number.isInteger(tab?.id))throw Error('Não foi possível identificar a aba de origem. Abra a lateral para verificar o vídeo.');
+    const frameId=Number.isInteger(info.frameId)?info.frameId:0;
+    const dimensions=await contextVideoDimensions(tab.id,frameId,url);
+    const stored=await chrome.storage.local.get('webVideoMinimum');
+    const minimum=MediaCore.normalizeVideoMinimum(stored.webVideoMinimum);
+    if(dimensions.width<=minimum||dimensions.height<=minimum)
+     throw Error(`O vídeo tem ${dimensions.width} × ${dimensions.height} px e não atende ao limite atual de ${minimum} × ${minimum} px. Ajuste o limite ou verifique outra mídia na lateral.`);
+    item.width=dimensions.width;item.height=dimensions.height;
+   }catch(error){await showContextVideoNotice(tab?.id,error?.message||'Não foi possível verificar este vídeo. Abra a lateral para conferir a mídia.');return;}
+  }
+  await handle({action:'enqueue',items:[item],skip:false},{});
+ }).catch(error=>console.error(err(error)));
 });
 
 async function resolvePost(raw){
