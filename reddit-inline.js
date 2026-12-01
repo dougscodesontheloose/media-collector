@@ -40,8 +40,23 @@
   const info={site:'reddit.com',page:identity(post),...permalink(post)};
   const player=nodes(post,playerSelector);
   function videoDimensions(url){
-   const video=player.find(element=>element.tagName==='VIDEO'&&[element.currentSrc,element.src,element.getAttribute('src'),...element.querySelectorAll('source[src]')].some(raw=>C.absolute(typeof raw==='string'?raw:raw?.src||raw?.getAttribute?.('src'),location.href)===url));
-   return {width:Number(video?.videoWidth)||0,height:Number(video?.videoHeight)||0};
+   const videos=player.filter(element=>element.tagName==='VIDEO'&&!element.mediaKeys);
+   const sources=video=>[video.currentSrc,video.src,video.getAttribute('src'),...video.querySelectorAll('source[src]')]
+    .map(raw=>C.absolute(typeof raw==='string'?raw:raw?.src||raw?.getAttribute?.('src'),location.href));
+   const matching=videos.filter(video=>sources(video).includes(url));
+   let video=matching.length===1?matching[0]:null;
+   if(!video){
+    // Reddit MSE players expose a blob URL while the post's confirmed manifest
+    // uses the asset URL. Associate dimensions only when both sides are unique.
+    let manifestAsset='';
+    try{const parsed=new URL(url);if(parsed.hostname==='v.redd.it')manifestAsset=parsed.pathname.split('/')[1]||'';}catch{}
+    if(info.post&&info.postUrl&&videos.length===1&&assetKeys.size===1&&manifestAsset&&assetKeys.has(manifestAsset)&&
+       /^blob:/i.test(String(videos[0].currentSrc||videos[0].src||videos[0].getAttribute('src')||'')))video=videos[0];
+   }
+   const nested=video?[...video.querySelectorAll('source[src]')]:[];
+   const rawSource=video&&(video.currentSrc||video.src||video.getAttribute('src')||nested[0]?.src||nested[0]?.getAttribute('src')||'');
+   return {width:Number(video?.videoWidth)||0,height:Number(video?.videoHeight)||0,
+    source:video?(C.absolute(rawSource,location.href)||String(rawSource||'')):''};
   }
   function add(raw,kind,format='direct',extra={}){
    const url=C.absolute(raw,location.href);
@@ -101,7 +116,10 @@
    const u=new URL(href);
    if(u.hostname==='v.redd.it')src(href);
    else if(u.hostname==='i.redd.it'&&/\.(?:jpe?g|png|webp|avif|gif)$/i.test(u.pathname)){
-    if(!player.length||/\.gif$/i.test(u.pathname))add(href,'image');
+    const poster=player.some(element=>[element.poster,element.getAttribute('poster'),element.getAttribute('data-poster'),
+     ...nodes(element,'img').flatMap(image=>[image.currentSrc,image.src,image.getAttribute('src')])]
+     .some(raw=>C.absolute(raw,location.href)===href));
+    if(!poster)add(href,'image');
    }
   }
   // A still used as a video poster is distinct from the underlying media.
@@ -121,9 +139,9 @@
   button.disabled=true;
   try{
    const route=location.href, initial=permalink(post);
-   const current=()=>post.isConnected&&location.href===route&&permalink(post).post===initial.post;
+   const current=()=>{const latest=permalink(post);return post.isConnected&&location.href===route&&latest.post===initial.post&&latest.postUrl===initial.postUrl;};
    const found=collect(post);
-   const items=found.items;
+   const items=found.items,videoBindings=[];
    const originalGif=items.some(item=>/\.gif$/i.test(new URL(item.url).pathname));
    if(!originalGif&&found.assetKeys.size===1){
     const {items:observations=[]}=await chrome.runtime.sendMessage({target:'worker',action:'detected'});
@@ -142,15 +160,26 @@
     for(const candidate of candidates){
      const {url,format,observed,sourceType}=candidate;
      try{
-      const confirmed=await MediaInline.confirm({id:C.key(url),kind:'video',url,format,
-       ...found.info,available:true,...found.videoDimensions(url)},()=>{
+      const threshold=await chrome.runtime.sendMessage({target:'worker',action:'video-threshold-get'});
+      if(!Number.isInteger(threshold?.videoMinimum))throw Error('Não foi possível verificar o limite global dos vídeos. Tente novamente pela lateral.');
+      const minimum=threshold.videoMinimum;
+      const dimensions=found.videoDimensions(url);
+      if(!dimensions.source||!Number.isFinite(dimensions.width)||dimensions.width<=0||!Number.isFinite(dimensions.height)||dimensions.height<=0)
+       throw Error('Dimensões do vídeo indisponíveis; o limite global não pode ser validado.');
+      if(dimensions.width<=minimum||dimensions.height<=minimum)
+       throw Error(`Vídeo com ${dimensions.width} × ${dimensions.height} px abaixo do limite global de ${minimum} × ${minimum} px.`);
+      const stillBound=()=>{
        if(!current())return false;
-       const latest=collect(post);
-       return observed
+       const latest=collect(post),currentDimensions=latest.videoDimensions(url);
+       const samePlayer=currentDimensions.source===dimensions.source&&currentDimensions.width===dimensions.width&&currentDimensions.height===dimensions.height;
+       return samePlayer&&(observed
         ? latest.assetKeys.size===1&&latest.assetKeys.has(new URL(url).pathname.split('/')[1])
-        : latest.sources.has(url);
-      },{observed,manifest:format==='direct'?'':format,sourceType});
-      items.push(confirmed);sourceError=null;break;
+        : latest.sources.has(url));
+      };
+      const confirmed=await MediaInline.confirm({id:C.key(url),kind:'video',url,format,
+       ...found.info,available:true,width:dimensions.width,height:dimensions.height},stillBound,
+      {observed,manifest:format==='direct'?'':format,sourceType});
+      items.push(confirmed);videoBindings.push(stillBound);sourceError=null;break;
      }catch(error){sourceError=error;}
     }
     if(sourceError&&!items.length)throw sourceError;
@@ -158,7 +187,7 @@
    if(!items.length)throw Error(found.hasPlayer ?
     'Fonte do vídeo indisponível. Abra a publicação ou inicie a reprodução e tente novamente.' :
     'Nenhuma mídia carregada nesta publicação.');
-   if(!current())throw Error(MediaInline.retry);
+   if(!current()||!videoBindings.every(validate=>validate()))throw Error(MediaInline.retry);
    if(items.length>1)for(const [index,item] of items.entries())item.mediaPosition=index+1;
    const response=await chrome.runtime.sendMessage({target:'worker',action:'enqueue',items,skip:false});
    if(response?.error)throw Error(response.error);

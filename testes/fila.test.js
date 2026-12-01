@@ -173,6 +173,22 @@ test('menu de vídeo em rede social aplica o limite global selecionado',async()=
  assert.equal(state.job.current.item.width,420);assert.equal(state.job.current.item.height,420);
  assert.equal(h.entries.size,1);assert.equal(h.session['context-video-notice:14'],undefined);
 });
+test('manifesto Reddit MSE conserva dimensões verificadas e respeita o limite global estrito',async()=>{
+ const h=harness(),sender={url:'https://www.reddit.com/r/test/comments/abc123/title/',tab:{id:21},frameId:0,documentId:'reddit-doc'};
+ h.db.webVideoMinimum=500;
+ await h.request('download',{items:[item(90)]});
+ const media={id:'reddit-mse-manifest',url:'https://v.redd.it/redditasset/DASHPlaylist.mpd',kind:'video',format:'dash',site:'reddit.com',post:'abc123',postUrl:sender.url,width:1280,height:720,available:true,observed:true};
+ let reply=await h.request('enqueue',{items:[media]},sender);
+ assert.equal(reply.ok,true);let state=await h.request('status');
+ const queued=state.job.items.find(entry=>entry.id===media.id);
+ assert.ok(queued,'o manifesto confirmado deve permanecer na fila ativa');
+ assert.equal(queued.width,1280);assert.equal(queued.height,720);assert.equal(queued.videoMinimum,500);
+ for(const [id,width,height] of [['reddit-width-at-limit',500,720],['reddit-height-at-limit',1280,500]]){
+  reply=await h.request('enqueue',{items:[{...media,id,width,height}]},sender);
+  assert.match(reply.error,/abaixo do limite global de 500 × 500 px/);
+  state=await h.request('status');assert.equal(state.job.items.some(entry=>entry.id===id),false);
+ }
+});
 test('varredura lenta de quadros mantém a fila e o status disponíveis', async () => {
   const h=harness();
   let finishScan;
@@ -194,7 +210,7 @@ test('varredura lenta de quadros mantém a fila e o status disponíveis', async 
 test('falhas são registradas e cancelamento interrompe a fila', async () => {
   const h=harness(); await h.request('download',{items:[item(1,'https://cdn.test/falha'),item(2),item(3)]});
   let s=await h.request('status'); assert.equal(s.job.failed,1); assert.equal(s.job.current.id,1); assert.match(s.job.errors[0],/falha simulada/);
-  await h.request('cancel'); s=await h.request('status'); assert.equal(s.job.status,'cancelled'); assert.equal(s.job.done,0); assert.equal(s.job.items.length,0); assert.equal(h.entries.get(1).state,'interrupted');
+  await h.request('cancel',{},panelSender); s=await h.request('status'); assert.equal(s.job.status,'cancelled'); assert.equal(s.job.cancelledByUser,true); assert.equal(s.job.done,0); assert.equal(s.job.items.length,0); assert.equal(h.entries.get(1).state,'interrupted');
 });
 test('baixa apenas mídias, inclusive ao retomar uma fila anterior com link', async () => {
   const h=harness();
@@ -396,15 +412,15 @@ test('cancelar envio de blob revoga o processador sem finalizar arquivo',async()
  const h=harness(),native=nativeStreamFixture(h,{hold:m=>m.action==='stream-append'}),messages=[];h.db.job=processedJob();h.chrome.runtime.sendMessage=async msg=>{messages.push(msg);return {ok:true};};
  h.context.fetch=async()=>new Response(Buffer.from('data'),{headers:{'content-type':'video/mp4'}});
  await h.request('stream-ready',{token:'processador',blobUrl:'blob:chrome-extension://teste/processado',extension:'mp4',inspection:{duration:3,video:true,audio:true}});
- await until(()=>native.sent.some(m=>m.action==='stream-append'));await h.request('cancel');await until(()=>native.sent.some(m=>m.action==='stream-cancel'));
- assert.equal((await h.request('status')).job.status,'cancelled');assert(messages.some(m=>m.action==='release'));assert(!native.sent.some(m=>m.action==='stream-finish'));
+ await until(()=>native.sent.some(m=>m.action==='stream-append'));await h.request('cancel',{},panelSender);await until(()=>native.sent.some(m=>m.action==='stream-cancel'));
+ const state=await h.request('status');assert.equal(state.job.status,'cancelled');assert.equal(state.job.cancelledByUser,true);assert(messages.some(m=>m.action==='release'));assert(!native.sent.some(m=>m.action==='stream-finish'));
 });
 test('mse-abort durante envio de blob cancela o auxiliar e libera o processador',async()=>{
  const h=harness(),native=nativeStreamFixture(h,{hold:m=>m.action==='stream-append'}),messages=[];h.db.job=processedJob();h.chrome.runtime.sendMessage=async msg=>{messages.push(msg);return {ok:true};};
  h.context.fetch=async()=>new Response(Buffer.from('data'),{headers:{'content-type':'video/mp4'}});
  await h.request('stream-ready',{token:'processador',blobUrl:'blob:chrome-extension://teste/video',extension:'mp4',inspection:{duration:3,video:true,audio:true}});
  await until(()=>native.sent.some(m=>m.action==='stream-append'));await h.request('mse-abort',{token:'processador'});await until(()=>native.sent.some(m=>m.action==='stream-cancel'));
- assert.equal((await h.request('status')).job.status,'cancelled');assert(messages.some(m=>m.action==='release'));assert(!native.sent.some(m=>m.action==='stream-finish'));
+ const state=await h.request('status');assert.equal(state.job.status,'cancelled');assert.equal(state.job.cancelledByUser,undefined,'mse-abort por falha interna não deve parecer cancelamento explícito');assert(messages.some(m=>m.action==='release'));assert(!native.sent.some(m=>m.action==='stream-finish'));
 });
 test('mse-abort não confirma cancelamento enquanto auxiliar publica arquivo',async()=>{
  const h=harness(),native=nativeStreamFixture(h,{hold:m=>m.action==='stream-finish'});h.db.job=processedJob();h.chrome.runtime.sendMessage=async()=>({ok:true});
@@ -450,7 +466,7 @@ test('cancelar transmissão ao auxiliar mantém fila responsiva e não finaliza 
  const h=harness(),native=nativeStreamFixture(h,{hold:m=>m.action==='stream-append'});h.context.fetch=async()=>new Response(Buffer.from('data'),{headers:{'content-type':'video/mp4'}});
  await h.request('download',{items:[xVideo()],...folderRequest},panelSender);
  await until(()=>native.sent.some(m=>m.action==='stream-append'));
- await h.request('cancel');await until(()=>native.sent.some(m=>m.action==='stream-cancel'));const s=await h.request('status');assert.equal(s.job.status,'cancelled');assert(!native.sent.some(m=>m.action==='stream-finish'));
+ await h.request('cancel',{},panelSender);await until(()=>native.sent.some(m=>m.action==='stream-cancel'));const s=await h.request('status');assert.equal(s.job.status,'cancelled');assert(!native.sent.some(m=>m.action==='stream-finish'));
 });
 test('pausa mantém a transferência e retomar permite gravar',async()=>{
  const h=harness(),native=nativeStreamFixture(h,{hold:m=>m.action==='stream-append'});h.context.fetch=async()=>new Response(Buffer.from('data'),{headers:{'content-type':'video/mp4'}});
@@ -461,7 +477,7 @@ test('pausa mantém a transferência e retomar permite gravar',async()=>{
 test('não confirma cancelamento quando auxiliar está finalizando e pode publicar',async()=>{
  const h=harness(),native=nativeStreamFixture(h,{hold:m=>m.action==='stream-finish'});h.context.fetch=async()=>new Response(Buffer.from('data'),{headers:{'content-type':'video/mp4'}});
  await h.request('download',{items:[xVideo()],...folderRequest},panelSender);await until(()=>native.sent.some(m=>m.action==='stream-finish'));
- const pause=await h.request('pause');assert.match(pause.error,/finalizado e validado/);const cancel=await h.request('cancel');assert.match(cancel.error,/finalizado e validado/);let s=await h.request('status');assert.equal(s.job.status,'running');assert.equal(s.job.done,0);assert(!native.sent.some(m=>m.action==='stream-cancel'));
+ const pause=await h.request('pause');assert.match(pause.error,/finalizado e validado/);const cancel=await h.request('cancel',{},panelSender);assert.match(cancel.error,/finalizado e validado/);let s=await h.request('status');assert.equal(s.job.status,'running');assert.equal(s.job.done,0);assert(!native.sent.some(m=>m.action==='stream-cancel'));
  const finish=native.sent.find(m=>m.action==='stream-finish');native.reply({id:finish.id,event:'done',filename:'/Documents/Media Collector/Mídias/X.com/video.mp4'});await until(async()=>((await h.request('status')).job.status==='finished'));s=await h.request('status');assert.equal(s.job.done,1);assert.equal(s.job.failed,0);
 });
 function pendingStreamJob(){const item={...xVideo(),output:'mp4',destination:{mode:'folder',token:'documents'}};return {status:'running',items:[item],next:1,done:0,failed:0,errors:[],current:{item,index:0,stageId:'12345678-1234-1234-1234-123456789abc',stream:true,phase:'Finalizando'},total:1};}
@@ -474,7 +490,7 @@ test('resultado desconhecido pausa sem iniciar os próximos itens nem oferecer r
  const h=harness();h.db.job=pendingStreamJob();h.db.job.items.push(item(2));h.db.job.total=2;h.chrome.runtime.sendNativeMessage=async (_host,msg)=>({id:msg.id,event:'stream-status',status:'unknown'});h.startup();let s=await h.request('status');assert.equal(s.job.status,'paused');assert.equal(s.job.current.streamPending,true);assert.equal(s.job.current.awaitingBrowserFallback,undefined);assert.match(s.job.current.phase,/Verifique o destino antes de tentar novamente/);assert.equal(s.job.next,1);assert.equal(h.entries.size,0);
  const resume=await h.request('pause');assert.match(resume.error,/Verifique a pasta de destino/);s=await h.request('status');assert.equal(s.job.status,'paused');assert.equal(s.job.next,1);
  const fallback=await h.request('browser-fallback-confirm',{},panelSender);assert.match(fallback.error,/Não há um item aguardando confirmação/);assert.equal(h.entries.size,0);
- const cancel=await h.request('cancel');assert.match(cancel.warning,/não confirmado/);s=await h.request('status');assert.equal(s.job.status,'cancelled');assert.equal(s.job.done,0);assert.match(s.job.errors[0],/pode já existir/);assert.equal(s.job.unresolvedStreams.length,1);assert.equal(h.entries.size,0);
+ const cancel=await h.request('cancel',{},panelSender);assert.match(cancel.warning,/não confirmado/);s=await h.request('status');assert.equal(s.job.status,'cancelled');assert.equal(s.job.done,0);assert.match(s.job.errors[0],/pode já existir/);assert.equal(s.job.unresolvedStreams.length,1);assert.equal(h.entries.size,0);
 });
 test('auxiliar confirma interrupção terminal sem salvar nem repetir download',async()=>{
  const h=harness();h.db.job=pendingStreamJob();h.chrome.runtime.sendNativeMessage=async (_host,msg)=>({id:msg.id,event:'stream-status',status:'interrupted'});h.startup();const s=await h.request('status');assert.equal(s.job.status,'finished');assert.equal(s.job.failed,1);assert.equal(s.job.done,0);assert.equal(h.entries.size,0);
@@ -494,7 +510,7 @@ test('download explícito sem filtro de duplicatas aceita mídia presente no his
 test('fila responde ao cancelamento enquanto fetch inicial aguarda resposta',async()=>{
  const h=harness();nativeStreamFixture(h);let fetchAborted=false;
  h.context.fetch=(_url,{signal})=>new Promise((_resolve,reject)=>signal.addEventListener('abort',()=>{fetchAborted=true;reject(Error('abort'));},{once:true}));
- await h.request('download',{items:[xVideo()],...folderRequest},panelSender);await new Promise(r=>setTimeout(r,0));const result=await h.request('cancel');assert.equal(result.ok,true);await until(()=>fetchAborted);const s=await h.request('status');assert.equal(s.job.status,'cancelled');assert.equal(h.entries.size,0);
+ await h.request('download',{items:[xVideo()],...folderRequest},panelSender);await new Promise(r=>setTimeout(r,0));const result=await h.request('cancel',{},panelSender);assert.equal(result.ok,true);await until(()=>fetchAborted);const s=await h.request('status');assert.equal(s.job.status,'cancelled');assert.equal(h.entries.size,0);
 });
 test('fetch inicial sem resposta não inicia automaticamente o download do navegador',async()=>{
  const h=harness(),native=nativeStreamFixture(h);let aborted=false;h.context.setTimeout=(fn,ms)=>setTimeout(fn,ms===10000?1:ms);h.context.fetch=(_url,{signal})=>new Promise((_resolve,reject)=>signal.addEventListener('abort',()=>{aborted=true;reject(Error('abort'));},{once:true}));
@@ -532,11 +548,11 @@ test('Downloads direto fica memorizado e pode ser desmarcado sem usar Save As',a
 });
 test('auxiliar que não responde ao consultar status não bloqueia a fila indefinidamente',async()=>{
  const h=harness();h.db.job=pendingStreamJob();h.context.setTimeout=(fn,ms)=>setTimeout(fn,ms===5000?1:ms);h.chrome.runtime.sendNativeMessage=()=>new Promise(()=>{});
- const s=await h.request('status');assert.equal(s.job.current.streamPending,true);assert.match(s.job.current.phase,/não confirmado/);const cancel=await h.request('cancel');assert.match(cancel.warning,/não confirmado/);assert.equal((await h.request('status')).job.status,'cancelled');assert.equal(h.entries.size,0);
+ const s=await h.request('status');assert.equal(s.job.current.streamPending,true);assert.match(s.job.current.phase,/não confirmado/);const cancel=await h.request('cancel',{},panelSender);assert.match(cancel.warning,/não confirmado/);assert.equal((await h.request('status')).job.status,'cancelled');assert.equal(h.entries.size,0);
 });
 test('auxiliar com processamento confirmado impede encerrar pendência sem confirmação',async()=>{
  const h=harness();h.db.job=pendingStreamJob();h.chrome.runtime.sendNativeMessage=async (_host,msg)=>({id:msg.id,event:'stream-status',status:'processing'});
- let s=await h.request('status');assert.equal(s.job.current.streamStatus,'processing');const cancel=await h.request('cancel');assert.match(cancel.error,/aguarde/);s=await h.request('status');assert.equal(s.job.status,'running');assert.equal(s.job.done,0);assert.equal(h.entries.size,0);
+ let s=await h.request('status');assert.equal(s.job.current.streamStatus,'processing');const cancel=await h.request('cancel',{},panelSender);assert.match(cancel.error,/aguarde/);s=await h.request('status');assert.equal(s.job.status,'running');assert.equal(s.job.done,0);assert.equal(h.entries.size,0);
 });
 test('reconciliação preserva diagnóstico seguro de duração inválida',async()=>{
  const h=harness();h.db.job=pendingStreamJob();h.chrome.runtime.sendNativeMessage=async (_host,msg)=>({id:msg.id,event:'stream-status',status:'failed',diagnostic:{phase:'stream-finish',type:'InvalidMedia',message:'A duração do arquivo não corresponde à origem.'}});

@@ -531,10 +531,17 @@ async function discoverSocial(){
 }
 async function downloadSocialAll(){
  if(!socialCollector)throw Error('Abra uma página do Facebook ou LinkedIn.');
- const candidates=items.filter(item=>item.available&&item.url&&!needsVerification(item)&&!needsImageVariant(item));
+ await globalThis.mediaCollectorVideoMinimumReady?.();
+ const candidates=items.filter(item=>item.available&&item.url&&!needsVerification(item)&&!needsImageVariant(item)&&
+  (item.kind!=='video'||hasVerifiedVideoDimensions(item)&&videoQualityAllowed(item)));
  const unique=[...new Map(candidates.map(item=>[item.url,item])).values()];
+ const skippedVideos=items.filter(item=>!item.mseCapture&&item.kind==='video'&&(item.available||item.url)&&
+  (!hasVerifiedVideoDimensions(item)||!videoQualityAllowed(item))).length;
  const captures=items.filter(item=>item.mseCapture===true),pending=items.filter(item=>!item.available&&!item.mseCapture).length;
- if(!unique.length&&!captures.length)throw Error('Não há mídias disponíveis na lista atual. Use “Descobrir mais” para procurar outras.');
+ if(!unique.length&&!captures.length){
+  if(skippedVideos){$('social-collector-status').textContent=`Nenhuma mídia elegível para baixar. ${skippedVideos} vídeo(s) pulado(s): dimensões não verificadas ou abaixo do limite atual.`;return;}
+  throw Error('Não há mídias disponíveis na lista atual. Use “Descobrir mais” para procurar outras.');
+ }
  let captureResult={saved:0,skipped:0,failed:[]},captureError='',enqueueError='',queued=0;
  if(captures.length){
   try{captureResult=await askTab('social-capture',{ids:captures.map(item=>item.id),skip:$('skip').checked,outputFormat:$('video-format').value});}
@@ -545,7 +552,7 @@ async function downloadSocialAll(){
   catch(error){enqueueError=error.message||'Não foi possível enfileirar as mídias diretas.';}
  }
  const issues=[captureError,enqueueError,...(captureResult.failed||[]).map(item=>item.error)].filter(Boolean);
- $('social-collector-status').textContent=`${captureResult.saved||0} vídeo(s) temporário(s) salvo(s), ${captureResult.skipped||0} já baixado(s), ${queued} mídia(s) direta(s) enfileirada(s).${captureResult.cancelled?' A fila foi cancelada antes dos demais itens.':''}${issues.length?` Resultado parcial: ${issues[0]}`:''}${pending?` ${pending} outro(s) item(ns) seguem indisponíveis.`:''}`;
+ $('social-collector-status').textContent=`${captureResult.saved||0} vídeo(s) temporário(s) salvo(s), ${captureResult.skipped||0} já baixado(s), ${queued} mídia(s) direta(s) enfileirada(s).${skippedVideos?` ${skippedVideos} vídeo(s) pulado(s): dimensões não verificadas ou abaixo do limite atual.`:''}${captureResult.cancelled?' A fila foi cancelada antes dos demais itens.':''}${issues.length?` Resultado parcial: ${issues[0]}`:''}${pending?` ${pending} outro(s) item(ns) seguem indisponíveis.`:''}`;
 }
 $('social-discover').onclick=()=>action(discoverSocial);
 $('social-download-all').onclick=()=>action(downloadSocialAll);

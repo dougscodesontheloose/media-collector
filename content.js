@@ -371,7 +371,7 @@
       }catch(error){
         result.failed.push({id,error:MediaInline.errorMessage(error,'Não foi possível processar o vídeo temporário.')});
         const latest=await chrome.runtime.sendMessage({target:'worker',action:'status'}).catch(()=>null);
-        if(latest?.job?.status==='cancelled'){result.cancelled=true;break;}
+        if(latest?.job?.cancelledByUser===true){result.cancelled=true;break;}
       }
     }
     state.autoStatus='';state.updated=Date.now();

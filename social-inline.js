@@ -131,7 +131,7 @@
    if(captures.length){
     const status=await chrome.runtime.sendMessage({target:'worker',action:'status'});
     if(['running','paused'].includes(status?.job?.status))throw Error('Aguarde a fila atual antes de baixar vídeo temporário desta publicação.');
-    let saved=0,queued=0,issues=[];
+    let saved=0,queued=0,issues=[],cancelled=false;
     for(const candidate of captures){
      const video=candidate.captureElement,info={kind:'video',format:'mse',site,page:candidate.page,post:candidate.post,postUrl:candidate.postUrl,mediaPosition:candidate.capturePosition||candidate.mediaPosition};
      try{
@@ -140,9 +140,15 @@
       await MediaCapture.download(video,info,'mp4',true,()=>false,
        ()=>notice('Aguardando o vídeo carregar…'),()=>notice('Processando o vídeo no navegador…'),()=>{if(!same()||!video.isConnected)throw Error(MediaInline.retry);});
       saved++;
-     }catch(error){issues.push(MediaInline.errorMessage(error,'Vídeo temporário indisponível.'));}
+     }catch(error){
+      issues.push(MediaInline.errorMessage(error,'Vídeo temporário indisponível.'));
+      const latest=await chrome.runtime.sendMessage({target:'worker',action:'status'}).catch(()=>null);
+      if(latest?.job?.cancelledByUser===true||/coleta interrompida pelo usuário/i.test(error?.message||'')){
+       cancelled=true;break;
+      }
+     }
     }
-    if(direct.length){
+    if(direct.length&&!cancelled){
      if(!same()||!direct.every(item=>sourceStillMatches(item,item.captureElement,scope)))issues.push('A publicação mudou; as outras mídias não foram enfileiradas.');
      else try{
       direct.forEach(item=>delete item.captureElement);
@@ -151,7 +157,7 @@
       queued=direct.length;
      }catch(error){issues.push(MediaInline.errorMessage(error,'As outras mídias não foram enfileiradas.'));}
     }
-    notice(`${saved?`${saved} vídeo(s) processado(s). `:''}${queued?`${queued} mídia(s) na fila. `:''}${issues.length?`Resultado parcial: ${issues[0]}`:initial.partial?'Carrossel incompleto: outras mídias ainda não estavam carregadas.':'Download iniciado.'}`);
+    notice(`${saved?`${saved} vídeo(s) processado(s). `:''}${queued?`${queued} mídia(s) na fila. `:''}${cancelled?'Lote cancelado; as próximas mídias não foram iniciadas. ':''}${issues.length?`Resultado parcial: ${issues[0]}`:initial.partial?'Carrossel incompleto: outras mídias ainda não estavam carregadas.':'Download iniciado.'}`);
     return;
    }
    if(!same()||direct.some(item=>!sourceStillMatches(item,item.captureElement,scope)))throw Error(MediaInline.retry);

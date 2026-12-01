@@ -11,11 +11,15 @@ test('Reddit informa falha do vídeo mesmo quando a foto do post entrou na fila'
   {href:'https://v.redd.it/asset/DASHPlaylist.mpd'},
   {href:'https://i.redd.it/photo.jpg'}
  ];
+ const player={tagName:'VIDEO',currentSrc:'blob:reddit-video',src:'blob:reddit-video',videoWidth:1280,videoHeight:720,mediaKeys:null,
+  getAttribute(name){return name==='src'?'blob:reddit-video':null;},querySelectorAll(){return [];}};
  const post={isConnected:true,parentElement:null,
   getAttribute(name){return name==='author'?'alice':name==='permalink'?'https://www.reddit.com/r/test/comments/postid/title':null;},
   querySelectorAll(selector){
    if(selector==='a[href]')return links;
-   if(selector==='*'||selector==='a[href^="/user/"],a[href^="/u/"]'||selector==='a[href*="/comments/"]'||selector.includes('video'))return [];
+   if(selector==='*')return [player,...links];
+   if(selector==='video,shreddit-player,[data-testid="video-player"]')return [player];
+   if(selector==='a[href^="/user/"],a[href^="/u/"]'||selector==='a[href*="/comments/"]')return [];
    return [];
   },
   querySelector(){return null;},
@@ -31,7 +35,7 @@ test('Reddit informa falha do vídeo mesmo quando a foto do post entrou na fila'
  const MediaInline={retry:'A mídia mudou.',errorMessage(error,fallback){return error?.message||fallback;},async confirm(){throw Error('Falha ao processar DASH');}};
  const ctx=vm.createContext({document,window,location:{href:'https://www.reddit.com/r/test/'},URL,MediaCore,MediaInline,
   MutationObserver:class{observe(){}},
-  chrome:{runtime:{async sendMessage(message){messages.push(message);return message.action==='detected'?{items:[]}:{ok:true};}}},
+  chrome:{runtime:{async sendMessage(message){messages.push(message);return message.action==='detected'?{items:[]}:message.action==='video-threshold-get'?{videoMinimum:500}:{ok:true};}}},
   setTimeout(){return 0;},clearTimeout(){}});
  vm.runInContext(fs.readFileSync(path.join(__dirname,'..','reddit-inline.js'),'utf8'),ctx);
  assert.equal(typeof clickHandler,'function');
