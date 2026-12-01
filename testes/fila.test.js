@@ -189,6 +189,18 @@ test('manifesto Reddit MSE conserva dimensões verificadas e respeita o limite g
   state=await h.request('status');assert.equal(state.job.items.some(entry=>entry.id===id),false);
  }
 });
+test('manifesto HLS do X chega à fila com dimensões do player blob sem lookup por URL exata',async()=>{
+ const h=harness(),sender={url:'https://x.com/alice/status/123',tab:{id:22},frameId:0,documentId:'x-doc'};
+ h.db.webVideoMinimum=500;
+ await h.request('download',{items:[item(90)]});
+ const media={id:'x-hls-blob',url:'https://video.twimg.com/ext_tw_video/123/pl/master.m3u8',kind:'video',format:'hls',site:'x.com',
+  post:'123',postUrl:sender.url,width:720,height:1280,available:true};
+ const reply=await h.request('enqueue',{items:[media]},sender);
+ assert.equal(reply.ok,true);
+ const state=await h.request('status'),queued=state.job.items.find(entry=>entry.id===media.id);
+ assert.ok(queued);assert.equal(queued.width,720);assert.equal(queued.height,1280);assert.equal(queued.videoMinimum,500);
+ assert.equal(h.contextVideoCalls.length,0,'dimensões do player devem impedir fallback para a URL HLS no DOM');
+});
 test('varredura lenta de quadros mantém a fila e o status disponíveis', async () => {
   const h=harness();
   let finishScan;

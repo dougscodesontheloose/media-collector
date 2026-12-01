@@ -135,6 +135,14 @@ function hasVerifiedVideoDimensions(option){return Number.isFinite(Number(option
 function videoThresholdError(){const minimum=activeVideoMinimum();return `Nenhuma qualidade confirmada atende ao limite acima de ${minimum} × ${minimum} px.`;}
 function videoDimensionsUnavailableError(){return 'Dimensões indisponíveis; não foi possível aplicar o filtro de vídeo. Abra a lateral e use “Verificar fonte” para conferir esta mídia.';}
 function videoOptionsError(options){return (options||[]).some(hasVerifiedVideoDimensions)?videoThresholdError():videoDimensionsUnavailableError();}
+function selectVideoQuality(item,eligible){
+ if(item.quality!==undefined&&!eligible.some(option=>String(option.id)===String(item.quality)))
+  throw Error('A qualidade selecionada saiu do filtro atual. Atualize a qualidade antes de baixar.');
+ const option=eligible.find(candidate=>item.quality!==undefined&&String(candidate.id)===String(item.quality))||eligible[0];
+ if(!hasVerifiedVideoDimensions(option))throw Error(videoDimensionsUnavailableError());
+ item.quality=option.id;item.width=Number(option.width);item.height=Number(option.height);
+ return option;
+}
 function refreshVideoQualityLists(){
  for(const [id,source] of qualitySources){
   const item=items.find(candidate=>candidate.id===id);
@@ -603,8 +611,7 @@ async function downloadMedia(chosen,quick=false,again=false,destination){
   const source=await StreamTools.inspect(item.url,item.format);qualitySources.set(item.id,source);refreshVideoQualityLists();
   const eligible=qualityLists.get(item.id)||[];
   if(!eligible.length)throw Error(videoOptionsError(source));
-  if(item.quality!==undefined&&!eligible.some(q=>String(q.id)===String(item.quality)))throw Error('A qualidade selecionada saiu do filtro atual. Atualize a qualidade antes de baixar.');
-  item.quality??=eligible[0].id;
+  selectVideoQuality(item,eligible);
  }
  if(!webGeneral)for(const item of chosen.filter(i=>i.kind==='video'&&!i.capture&&!['hls','dash'].includes(i.format))){
   const size={width:Number(item.width),height:Number(item.height)},minimum=activeVideoMinimum();
