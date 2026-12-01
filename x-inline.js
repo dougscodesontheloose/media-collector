@@ -256,7 +256,9 @@
       checkProtection(video);
       if(source){
        const selected={...source,duration:playerDuration(video)};
+       const dimensions=directVariantDimensions(selected.url)||{};
        const confirmed=await MediaInline.confirm({...item(info,'video',selected.url,selected.format),
+        width:Number(video?.videoWidth)||dimensions.width||0,height:Number(video?.videoHeight)||dimensions.height||0,
         duration:selected.duration,expectedBytes:selected.expectedBytes},()=>
         current()&&(!video||video.isConnected&&video.closest('article')===article)&&
         (selected.observed||sourceOf(video)?.url===selected.url),{

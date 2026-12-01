@@ -13,16 +13,30 @@ test('filtros respeitam o tipo e dimensões e não inventam dimensões', () => {
   assert.equal(C.visible({kind:'video',width:0,height:0},{kind:'all',minWidth:500}),false);
   assert.equal(C.visible({kind:'video',width:0,height:0},{kind:'video'}),true);
 });
-test('limites da web são estritos, ajustáveis para imagens e preservam áudio', () => {
-  assert.equal(C.webEligible({kind:'image',width:500,height:900}),false);
+test('limite de imagens é inclusivo e limite de vídeos é estrito', () => {
+  assert.equal(C.webEligible({kind:'image',width:499,height:900}),false);
+  assert.equal(C.webEligible({kind:'image',width:500,height:900}),true);
   assert.equal(C.webEligible({kind:'image',width:501,height:501}),true);
   assert.equal(C.webEligible({kind:'image',width:300,height:301},100),true);
-  assert.equal(C.webEligible({kind:'image',width:1000,height:2000},1000),false);
+  assert.equal(C.webEligible({kind:'image',width:1000,height:2000},1000),true);
   assert.equal(C.webEligible({kind:'image',width:1001,height:1001},1000),true);
-  assert.equal(C.webEligible({kind:'video',width:500,height:1080},100),false);
-  assert.equal(C.webEligible({kind:'video',width:1920,height:1080},1000),true);
+  assert.equal(C.webEligible({kind:'video',width:500,height:1080},0,500),false);
+  assert.equal(C.webEligible({kind:'video',width:500,height:500},0,490),true);
+  assert.equal(C.webEligible({kind:'video',width:500,height:500},0,500),false);
+  assert.equal(C.webEligible({kind:'video',width:510,height:510},0,500),true);
+  assert.equal(C.webEligible({kind:'video',width:490,height:510},0,480),true);
+  assert.equal(C.webEligible({kind:'video',width:1920,height:1080},1000,1000),true);
+  assert.equal(C.webEligible({kind:'image',width:501,height:501},0,1000),true);
   assert.equal(C.webEligible({kind:'video',width:0,height:0}),false);
   assert.equal(C.webEligible({kind:'audio',width:0,height:0}),true);
+});
+test('normaliza o limite global de vídeo em passos de 100 entre 0 e 1000 px',()=>{
+  assert.equal(C.normalizeVideoMinimum(undefined),500);
+  assert.equal(C.normalizeVideoMinimum(540),500);
+  assert.equal(C.normalizeVideoMinimum(600),600);
+  assert.equal(C.normalizeVideoMinimum(-30),0);
+  assert.equal(C.normalizeVideoMinimum(1400),1000);
+  assert.equal(C.normalizeVideoMinimum('inválido'),500);
 });
 test('capas de vídeo do YouTube ficam fora do botão rápido, mas podem continuar no painel', () => {
   assert.equal(C.isYouTubePreview('news.google.com','https://i.ytimg.com/vi/abc123/hqdefault.jpg'),true);

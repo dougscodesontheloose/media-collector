@@ -514,7 +514,7 @@ def publish_stream(transfer):
 
 
 STAGING_FOLDER = "Media Collector Temporarios"
-CATEGORIES = {"Instagram", "X.com", "Reddit", "Web geral"}
+CATEGORIES = {"Instagram", "X.com", "Reddit", "Facebook", "LinkedIn", "Web geral"}
 EXTENSION = r"mp4|webm|m4v|mov|ogv|mkv|mp3|m4a|aac|opus|ogg|wav|flac|jpe?g|png|gif|webp|avif|svg|bmp|ico|tiff|jxl"
 
 
@@ -1219,9 +1219,23 @@ def finish_page_job(job, event):
     send(event)
 
 
-def eligible_video_size(width, height):
-    return all(isinstance(value, (int, float)) and math.isfinite(value) and value > 500
+def eligible_video_size(width, height, minimum=500):
+    return all(isinstance(value, (int, float)) and math.isfinite(value) and value > minimum
                for value in (width, height))
+
+
+def video_minimum(payload, fallback=500):
+    value = payload.get("videoMinimum", fallback)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > 1000:
+        raise ValueError("O limite mínimo do vídeo deve estar entre 0 e 1000 px, em passos de 100 px.")
+    return value // 100 * 100
+
+
+def page_destination_folder(payload):
+    token = payload.get("destination")
+    if not isinstance(token, str) or not token:
+        raise ValueError("O auxiliar não recebeu um destino persistente. Escolha Downloads ou uma pasta antes de iniciar o download.")
+    return destination_folder(token, payload.get("category", "Web geral"))
 
 
 def run_page_job(job, payload):
@@ -1239,6 +1253,7 @@ def run_page_job(job, payload):
         args = [ytdlp, "--ignore-config", "--no-playlist", "--no-warnings",
                 "--ffmpeg-location", ffmpeg, "--proxy", proxy_url, "--downloader", "native"]
         if payload["action"] == "page-analyze":
+            minimum = video_minimum(payload)
             send({"id": job["id"], "event": "started"})
             with tempfile.TemporaryFile(mode="w+b") as output:
                 yt_process(job, args + ["--skip-download", "--dump-single-json", "--", url], output)
@@ -1259,7 +1274,7 @@ def run_page_job(job, payload):
                     continue
                 if audio_only and item.get("acodec") in (None, "none"):
                     continue
-                if not audio_only and (item.get("vcodec") == "none" or not eligible_video_size(width, height)):
+                if not audio_only and (item.get("vcodec") == "none" or not eligible_video_size(width, height, minimum)):
                     continue
                 formats.append({"id": fid, "width": width, "height": height,
                                 "ext": str(item.get("ext") or "")[:12],
@@ -1271,7 +1286,7 @@ def run_page_job(job, payload):
                 raise ValueError("Nenhum vídeo elegível com dimensões verificadas foi encontrado.")
             with STATE_LOCK:
                 page_analyses.clear()
-                page_analyses[job["id"]] = {"url": url, "formats": formats, "duration": info.get("duration"),
+                page_analyses[job["id"]] = {"url": url, "formats": formats, "duration": info.get("duration"), "videoMinimum": minimum,
                     "audioOnly": audio_only, "audio": any(f.get("acodec") not in (None, "none") and not f.get("has_drm") for f in info.get("formats", []))}
             finish_page_job(job, {"id": job["id"], "event": "page-formats", "formats": formats})
             return
@@ -1279,6 +1294,7 @@ def run_page_job(job, payload):
             analysis = page_analyses.get(payload.get("analysisId"))
         if not analysis or analysis["url"] != url:
             raise ValueError("Analise esta página novamente antes de baixar.")
+        minimum = video_minimum(payload, analysis.get("videoMinimum", 500))
         selected = next((f for f in analysis["formats"] if f["id"] == payload.get("formatId")), None)
         if not selected:
             raise ValueError("Formato não encontrado na análise desta página.")
@@ -1287,7 +1303,9 @@ def run_page_job(job, payload):
             raise ValueError("Escolha MP4, WebM, MP3 ou M4A.")
         if analysis["audioOnly"] and output_format not in ("mp3", "m4a"):
             raise ValueError("Analise a página novamente com um formato de vídeo selecionado.")
-        folder = destination_folder(payload.get("destination"), payload.get("category", "Web geral"))
+        if not analysis["audioOnly"] and not eligible_video_size(selected.get("width"), selected.get("height"), minimum):
+            raise ValueError("A qualidade selecionada está abaixo do limite atual. Analise a página novamente.")
+        folder = page_destination_folder(payload)
         folder.mkdir(parents=True, exist_ok=True)
         send({"id": job["id"], "event": "started"})
         with tempfile.TemporaryDirectory(prefix=".media-collector-", dir=folder) as temp:
@@ -1307,10 +1325,10 @@ def run_page_job(job, payload):
             if (not analysis["audioOnly"] and "video" not in source_types) or ((selected["audio"] or analysis["audio"]) and "audio" not in source_types):
                 raise ValueError("O arquivo recebido não contém as faixas esperadas.")
             if not analysis["audioOnly"] and not any(
-                stream.get("codec_type") == "video" and eligible_video_size(stream.get("width"), stream.get("height"))
+                stream.get("codec_type") == "video" and eligible_video_size(stream.get("width"), stream.get("height"), minimum)
                 for stream in source_streams
             ):
-                raise ValueError("O vídeo recebido não ultrapassa 500 × 500 px.")
+                raise ValueError(f"O vídeo recebido não ultrapassa {minimum} × {minimum} px.")
             expected = analysis.get("duration")
             expected = expected if isinstance(expected, (int, float)) and not isinstance(expected, bool) and math.isfinite(expected) and expected > 0 else None
             result = temp / ("resultado." + output_format)

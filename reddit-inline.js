@@ -39,6 +39,10 @@
   const items=new Map(), sources=new Map(), assetKeys=new Set();
   const info={site:'reddit.com',page:identity(post),...permalink(post)};
   const player=nodes(post,playerSelector);
+  function videoDimensions(url){
+   const video=player.find(element=>element.tagName==='VIDEO'&&[element.currentSrc,element.src,element.getAttribute('src'),...element.querySelectorAll('source[src]')].some(raw=>C.absolute(typeof raw==='string'?raw:raw?.src||raw?.getAttribute?.('src'),location.href)===url));
+   return {width:Number(video?.videoWidth)||0,height:Number(video?.videoHeight)||0};
+  }
   function add(raw,kind,format='direct',extra={}){
    const url=C.absolute(raw,location.href);
    if(!url||new URL(url).protocol!=='https:')return;
@@ -111,7 +115,7 @@
        ![...items.values()].some(item=>new URL(item.url).pathname===u.pathname))add(raw,'image');
    }catch{}
   }
-  return {items:[...items.values()],sources,assetKeys,hasPlayer:player.length>0,info};
+  return {items:[...items.values()],sources,assetKeys,hasPlayer:player.length>0,info,videoDimensions};
  }
  async function download(button,post){
   button.disabled=true;
@@ -139,7 +143,7 @@
      const {url,format,observed,sourceType}=candidate;
      try{
       const confirmed=await MediaInline.confirm({id:C.key(url),kind:'video',url,format,
-       ...found.info,available:true,width:0,height:0},()=>{
+       ...found.info,available:true,...found.videoDimensions(url)},()=>{
        if(!current())return false;
        const latest=collect(post);
        return observed

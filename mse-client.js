@@ -30,8 +30,16 @@
   }
  }
  async function download(video,info,outputFormat='mp4',waitForCompletion=false,stopped=()=>false,onWait,onProcessing,ensureCurrent){
-  const snap=await waitForSnapshot(video,stopped,onWait,ensureCurrent);const reply=await chrome.runtime.sendMessage({target:'worker',action:'mse-prepare',item:info,outputFormat,duration:snap.duration,tracks:snap.tracks.map(t=>t.mime)});
-  if(reply?.error)throw Error(reply.error);const token=reply.token;
+  const snap=await waitForSnapshot(video,stopped,onWait,ensureCurrent);
+  const dimensions={width:Number(video.videoWidth),height:Number(video.videoHeight)};
+  const threshold=await chrome.runtime.sendMessage({target:'worker',action:'video-threshold-get'});
+  const minimum=Number.isInteger(threshold?.videoMinimum)?threshold.videoMinimum:500;
+  if(!Number.isFinite(dimensions.width)||dimensions.width<=0||!Number.isFinite(dimensions.height)||dimensions.height<=0)
+   throw Error('Dimensões do vídeo não verificadas. Reabra o player e tente novamente.');
+  if(dimensions.width<=minimum||dimensions.height<=minimum)
+   throw Error(`Vídeo com ${dimensions.width} × ${dimensions.height} px abaixo do limite global de ${minimum} × ${minimum} px.`);
+  const reply=await chrome.runtime.sendMessage({target:'worker',action:'mse-prepare',item:{...info,...dimensions},outputFormat,duration:snap.duration,tracks:snap.tracks.map(t=>t.mime)});
+  if(reply?.error)throw Error(reply.error);if(reply?.skipped)return {ok:true,skipped:true};const token=reply.token;
   try{
    for(let track=0;track<snap.tracks.length;track++)for(const chunk of snap.tracks[track].chunks)for(let offset=0;offset<chunk.length;offset+=262144){if(stopped())throw Error('Coleta interrompida pelo usuário.');ensureCurrent?.();if(!video.isConnected||(video.currentSrc||video.src)!==snap.blob||location.pathname!==snap.pathname)throw Error('O Story ou post mudou durante a captura.');const r=await chrome.runtime.sendMessage({target:'processor',action:'mse-append',token,track,data:encode(chunk.subarray(offset,offset+262144))});if(r?.error)throw Error(r.error);}
    if(stopped())throw Error('Coleta interrompida pelo usuário.');

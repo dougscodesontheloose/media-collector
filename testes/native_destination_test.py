@@ -37,6 +37,18 @@ class NativeDestinationTests(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
+    def test_web_video_threshold_is_validated_and_reused_for_page_analysis(self):
+        self.assertEqual(host.video_minimum({"videoMinimum": 0}), 0)
+        self.assertEqual(host.video_minimum({"videoMinimum": 540}), 500)
+        self.assertEqual(host.video_minimum({}), 500)
+        self.assertTrue(host.eligible_video_size(501, 900, 500))
+        self.assertFalse(host.eligible_video_size(500, 900, 500))
+        self.assertFalse(host.eligible_video_size(700, 500, 500))
+        self.assertTrue(host.eligible_video_size(1, 1, 0))
+        for invalid in (True, -10, 1010, "500"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "passos de 100"):
+                host.video_minimum({"videoMinimum": invalid})
+
     def choose(self, folder, remember):
         folder.mkdir()
         result = subprocess.CompletedProcess([], 0, stdout=str(folder) + "\n", stderr="")
@@ -68,6 +80,15 @@ class NativeDestinationTests(unittest.TestCase):
         self.assertEqual(host.publish_download(request), target)
         self.assertEqual(len(list(folder.iterdir())), 2)
 
+    def test_retry_cleans_staging_after_journal_commit(self):
+        request = self.staged()
+        with mock.patch.object(host, "cleanup_published_download"):
+            result = host.publish_download(request)
+        self.assertTrue(pathlib.Path(request["source"]).exists())
+        self.assertEqual(host.publish_download(request), result)
+        self.assertFalse(pathlib.Path(request["source"]).exists())
+        self.assertEqual([item.name for item in result.parent.iterdir()], [result.name])
+
     def test_remembered_destination_and_one_time_destination(self):
         first = self.choose(self.home / "Remember", True)
         once = self.choose(self.home / "One time", False)
@@ -75,6 +96,26 @@ class NativeDestinationTests(unittest.TestCase):
         result = host.publish_download({**self.staged(), "destination": once["destination"]})
         self.assertEqual(result.parent, self.home / "One time" / "X.com")
         self.assertEqual(host.get_destination(), first)
+
+    def test_social_categories_stay_inside_the_selected_destination(self):
+        selected = self.choose(self.home / "Social media", True)
+        for category in ("Facebook", "LinkedIn"):
+            folder = host.destination_folder(selected["destination"], category)
+            self.assertEqual(folder, self.home / "Social media" / category)
+            self.assertTrue(folder.is_dir())
+        with self.assertRaisesRegex(host.InvalidMedia, "Origem da mídia inválida"):
+            host.destination_folder(selected["destination"], "Outro site")
+
+    def test_page_extraction_requires_and_uses_the_selected_destination_token(self):
+        selected = self.choose(self.home / "Page extraction folder", True)
+        target = host.page_destination_folder({
+            "destination": selected["destination"], "category": "LinkedIn"
+        })
+        self.assertEqual(target, self.home / "Page extraction folder" / "LinkedIn")
+        self.assertTrue(target.is_dir())
+        with self.assertRaisesRegex(ValueError, "destino persistente"):
+            host.page_destination_folder({"category": "Web geral"})
+        self.assertFalse(host.default_destination().exists())
 
     def test_downloads_destination_is_stable_and_does_not_replace_custom_default(self):
         custom = self.choose(self.home / "Remember", True)
@@ -112,17 +153,6 @@ class NativeDestinationTests(unittest.TestCase):
         result = host.publish_download(request)
         self.assertEqual(result.read_bytes(), MP4_BOXES)
         self.assertEqual(len(list(result.parent.iterdir())), 1)
-        self.assertFalse(pathlib.Path(request["source"]).exists())
-        self.assertEqual(host.publish_download(request), result)
-
-    def test_retry_cleans_staging_after_journal_commit(self):
-        request = self.staged()
-        with mock.patch.object(host, "cleanup_published_download"):
-            result = host.publish_download(request)
-        self.assertTrue(pathlib.Path(request["source"]).exists())
-        self.assertEqual(host.publish_download(request), result)
-        self.assertFalse(pathlib.Path(request["source"]).exists())
-        self.assertEqual([item.name for item in result.parent.iterdir()], [result.name])
 
     def test_missing_ffprobe_does_not_claim_known_audio_or_duration(self):
         request = {**self.staged(), "kind": "video", "expectedAudio": True}

@@ -1,64 +1,114 @@
 let fixedTabId=Number(new URL(location.href).searchParams.get('tab'))||null;let tabId=fixedTabId;
-const $=id=>document.getElementById(id),selected=new Set(),quality=new Map(),qualityLists=new Map(),imageVariants=new Map(),imageVariantLists=new Map(),imageVariantPending=new Set(),imageVariantErrors=new Map(),verifiedVideos=new Map();
+const $=id=>document.getElementById(id),selected=new Set(),quality=new Map(),qualityLists=new Map(),qualitySources=new Map(),imageVariants=new Map(),imageVariantLists=new Map(),imageVariantPending=new Set(),imageVariantErrors=new Map(),verifiedVideos=new Map();
 let transfers={},starting=new Map(),statusBusy=false;
-let items=[],state={},history={},job=null,fingerprint='',busy=false,playerItems=[],lastPlayerScan=0,webGeneral=false,currentPageKey='';
+let items=[],state={},history={},job=null,fingerprint='',busy=false,playerItems=[],lastPlayerScan=0,webGeneral=false,socialCollector=false,currentPageKey='';
 async function askTab(action,extra={}){if(!tabId)throw Error('Nenhuma aba selecionada.');const r=await chrome.tabs.sendMessage(tabId,{target:'collector',action,...extra},{frameId:0});if(r?.error)throw Error(r.error);return r;}
 async function askWorker(action,extra={}){const r=await chrome.runtime.sendMessage({target:'worker',action,...extra});if(r?.error)throw Error(r.error);return r;}
 function report(e){const status=$('action-status');status.hidden=false;status.textContent=e?.message||String(e);}
+async function consumeContextVideoNotice(){
+ if(!Number.isInteger(tabId))return;
+ const key=`context-video-notice:${tabId}`,stored=await chrome.storage.session.get(key),notice=stored[key];
+ if(!notice?.message)return;
+ await chrome.storage.session.remove(key).catch(()=>{});
+ report(notice.message);
+}
 function historyKey(id){return MediaNativeStream.transferKey(String(id),'history');}
 function wasDownloaded(id){return !!(history[historyKey(id)]||history[id]);}
-const imageSizes=[100,200,400,600,800,1000,1001];
-let overlayPort, lastConnectAttempt=0, hoverHost='', hoverDisabled={};
-let nativeDestination=false;
-function syncHoverSite(host){
- hoverHost=host;
- $('web-hover-site').checked=!hoverDisabled[host];
-}
-$('web-hover-site').onchange=async event=>{
- if(!hoverHost)return;
- const disabled={...hoverDisabled};
- if(event.target.checked)delete disabled[hoverHost];else disabled[hoverHost]=true;
- hoverDisabled=disabled;
- await chrome.storage.local.set({webHoverDisabled:disabled});
- syncOverlay();
-};
-function persistHoverFilters(){
+const imageSizes=[100,200,300,400,500,600,700,800,900,1000,1001];
+let overlayPort, lastConnectAttempt=0;
+const legacyHoverDisabledHosts=new Set();
+let nativeDestination=false,videoMinimum=500;
+const videoMinimumStorageKey='webVideoMinimum';
+let videoMinimumReady=Promise.resolve();
+function activeVideoMinimum(){return videoMinimum;}
+globalThis.mediaCollectorVideoMinimum=activeVideoMinimum;
+globalThis.mediaCollectorVideoMinimumReady=()=>videoMinimumReady;
+function persistImageFilters(){
  chrome.storage.local.set({webHoverOptions:imageFilters()}).catch(report);
+}
+function disableLegacyHover(host){
+ if(!host||legacyHoverDisabledHosts.has(host))return;
+ legacyHoverDisabledHosts.add(host);
+ chrome.storage.local.get(['webHoverDisabled']).then(({webHoverDisabled={}})=>{
+  if(webHoverDisabled[host])return;
+  chrome.storage.local.set({webHoverDisabled:{...webHoverDisabled,[host]:true}});
+ }).catch(()=>{});
 }
 function showFile(downloadId,filename){
  return filename?askWorker('destination-reveal',{filename}):chrome.downloads.show(downloadId);
 }
 async function refreshDestination(){
- const result=await askWorker('destination-get');
- nativeDestination=result.available;
- $('destination-choose').disabled=!nativeDestination;
+ let result;
+ try{result=await askWorker('destination-get');}
+ catch(error){result={available:false,destination:null,error:error.message,nativeError:error.message,extensionId:chrome.runtime.id,nativeHost:'com.media_collector.processor'};}
+ nativeDestination=result.available===true;
+ $('destination-choose').disabled=false;
+ $('destination-downloads').disabled=!nativeDestination;
+ $('destination-downloads').checked=result.destination?.isDownloads===true;
+ $('destination-recovery').hidden=nativeDestination;
+ $('destination-browser-mode').hidden=nativeDestination;
+ const extensionId=result.extensionId||chrome.runtime.id,hostName=result.nativeHost||'com.media_collector.processor';
+ if(!nativeDestination){
+  const nativeError=result.nativeError||result.error||'Não houve resposta do auxiliar local.';
+  const mismatch=/forbidden|denied|permission|access/i.test(nativeError);
+  const missing=/not found|not installed|could not find/i.test(nativeError);
+  const diagnosis=missing?'O host nativo não foi encontrado no registro deste navegador.':mismatch?'O navegador recusou o host nativo. Isso pode indicar que o ID atual da extensão não está em allowed_origins.':'Não foi possível completar o handshake com o host nativo.';
+  $('destination-diagnostic').textContent=`${diagnosis} Resposta: ${nativeError}. Host: ${hostName}. ID desta instalação: ${extensionId}.`;
+  $('destination-extension-id').textContent=extensionId;
+  const browser=await nativeBrowserName();
+  $('destination-install-command').textContent=`python3 -B native/install.py --browser ${browser} --extension-id ${extensionId}`;
+  $('destination-choose').textContent='Configurar auxiliar / escolher pasta';
+  $('destination-recovery').open=true;
+  $('destination-status').textContent=result.destination?.mode==='browser'
+   ?'Destino do navegador escolhido explicitamente. Pode haver uma pergunta por arquivo. Auxiliar local indisponível; o destino salvo não foi alterado.'
+   :result.destination?.folder
+    ?`Destino local mantido: ${result.destination.folder}. Auxiliar indisponível; downloads locais pausados até reconectar ou escolher o navegador explicitamente.`
+    :`${diagnosis} A gravação local está pausada. Use “Configurar auxiliar” para corrigir o registro ou escolha o destino do navegador explicitamente.`;
+  return;
+ }
+ $('destination-recovery').open=false;
  $('destination-choose').textContent=result.destination?.mode==='folder'&&!result.destination.isDownloads?'Alterar pasta padrão':'Escolher pasta para os downloads';
- if(result.destination)$('destination-downloads').checked=result.destination.isDownloads===true;
  $('destination-status').textContent=result.error||(
   result.destination?.mode==='browser'
-   ?'Gerenciado pelo navegador. A preferência “perguntar onde salvar” pode abrir um diálogo a cada arquivo.'
+   ?'Destino do navegador escolhido explicitamente. A preferência “perguntar onde salvar” pode abrir um diálogo a cada arquivo.'
    :result.destination?.isDownloads
-    ?nativeDestination?`Gravação direta em ${result.destination.folder}`:'Downloads foi selecionada, mas o auxiliar local está indisponível.'
+    ?`Gravação direta em ${result.destination.folder}`
    :result.destination?.folder
-    ?nativeDestination?`Memorizada: ${result.destination.folder}`:`Memorizada: ${result.destination.folder}. O auxiliar local está indisponível; os downloads não serão desviados para outra pasta.`
-    :'Auxiliar local indisponível. Instale o auxiliar para gravar diretamente em Downloads ou selecionar outra pasta.');
+    ?`Memorizada: ${result.destination.folder}`
+    :'Auxiliar local conectado. Escolha Downloads ou uma pasta para gravar diretamente.');
+}
+async function nativeBrowserName(){
+ if(/\bcomet\b/i.test(navigator.userAgent||''))return 'comet';
+ try{if(await navigator.brave?.isBrave?.())return 'brave';}catch{}
+ return 'chrome';
 }
 async function chooseSaveDestination(remember=false){
- if(!nativeDestination)return {mode:'ask'};
+ if(!nativeDestination)throw Error('O auxiliar local não está conectado. Abra “Diagnóstico e configuração do auxiliar” ou escolha explicitamente o destino do navegador.');
  const result=await askWorker('destination-choose',{remember});
  if(result.cancelled)return null;
  return result.destination;
 }
 $('destination-choose').onclick=()=>action(async()=>{
+ if(!nativeDestination){$('destination-recovery').hidden=false;$('destination-recovery').open=true;report('Auxiliar local indisponível. Confira o ID desta extensão e copie o comando de registro.');return;}
  const chosen=await chooseSaveDestination(true);
  if(!chosen||chosen.mode!=='folder')return;
  await refreshDestination();
 });
-$('destination-downloads').onchange=()=>action(async()=>{
- await askWorker('destination-downloads',{enabled:$('destination-downloads').checked});
- await refreshDestination();
+$('destination-recheck').onclick=()=>action(refreshDestination);
+$('destination-copy-command').onclick=()=>action(async()=>{
+ const command=$('destination-install-command').textContent;
+ try{await navigator.clipboard.writeText(command);report('Comando copiado. Execute-o no diretório da extensão para registrar o host com o ID atual.');}
+ catch{report('Copie manualmente o comando exibido e execute-o no diretório da extensão.');}
 });
-function currentImageSize(){return $('web-image-filter').checked?(imageSizes[Number($('web-image-size').value)]||600):0;}
+$('destination-browser-mode').onclick=()=>action(async()=>{
+ await askWorker('destination-browser',{enabled:true});await refreshDestination();
+ report('Destino do navegador selecionado explicitamente. As preferências do navegador podem perguntar onde salvar cada arquivo.');
+});
+$('destination-downloads').onchange=()=>action(async()=>{
+ try{await askWorker('destination-downloads',{enabled:$('destination-downloads').checked});}
+ finally{await refreshDestination();}
+});
+function currentImageSize(){return $('web-image-filter').checked?(imageSizes[Number($('web-image-size').value)]||100):0;}
 function syncOverlay(){
  if(!tabId)return;
  if(!overlayPort){
@@ -66,13 +116,8 @@ function syncOverlay(){
   overlayPort=port;
   port.onDisconnect.addListener(()=>{if(overlayPort===port)overlayPort=null;});
  }
- const originals=items.filter(i=>i.kind==='image'&&imageVariantLists.has(i.id)).slice(0,200)
-  .map(i=>[i.url,imageVariantLists.get(i.id).filter(size=>size.url!==i.url&&passesImageFilter({kind:'image',...size}))
-   .sort((a,b)=>b.width*b.height-a.width*a.height)]);
  try{
-  const imageMinimum=currentImageSize();
-  overlayPort.postMessage({tabId,enabled:webGeneral&&!hoverDisabled[hoverHost]&&['all','image'].includes($('kind').value),
-   minimum:imageMinimum||600,includeInterface:$('web-image-interface').checked,minWidth:Number($('min-width').value)||0,minHeight:Number($('min-height').value)||0,originals});
+  overlayPort.postMessage({tabId,enabled:false,minimum:0,includeInterface:false,originals:[]});
  }catch{overlayPort=null;}
 }
 function updateImageSize(){
@@ -80,8 +125,26 @@ function updateImageSize(){
  $('web-image-size').disabled=!size;
  $('web-image-size-label').textContent=label;
  $('web-image-size').setAttribute('aria-valuetext',label);
- syncOverlay();
 }
+function normalizeVideoMinimum(value){return MediaCore.normalizeVideoMinimum(value);}
+function imageSizeIndex(minimum){const value=Number(minimum);if(!Number.isFinite(value)||value<=100)return 0;if(value>1000)return imageSizes.length-1;return Math.max(0,imageSizes.indexOf(Math.floor(value/100)*100));}
+function videoThresholdLabel(){return videoMinimum===0?'Qualquer dimensão de vídeo verificada':`Acima de ${videoMinimum} × ${videoMinimum} px`;}
+function updateVideoMinimum(){const label=videoThresholdLabel();$('web-video-size').value=String(videoMinimum);$('web-video-size-label').textContent=label;$('web-video-size').setAttribute('aria-valuetext',label);}
+function videoQualityAllowed(option){const minimum=activeVideoMinimum();return Number(option.width)>minimum&&Number(option.height)>minimum;}
+function hasVerifiedVideoDimensions(option){return Number.isFinite(Number(option?.width))&&Number.isFinite(Number(option?.height))&&Number(option.width)>0&&Number(option.height)>0;}
+function videoThresholdError(){const minimum=activeVideoMinimum();return `Nenhuma qualidade confirmada atende ao limite acima de ${minimum} × ${minimum} px.`;}
+function videoDimensionsUnavailableError(){return 'Dimensões indisponíveis; não foi possível aplicar o filtro de vídeo. Abra a lateral e use “Verificar fonte” para conferir esta mídia.';}
+function videoOptionsError(options){return (options||[]).some(hasVerifiedVideoDimensions)?videoThresholdError():videoDimensionsUnavailableError();}
+function refreshVideoQualityLists(){
+ for(const [id,source] of qualitySources){
+  const item=items.find(candidate=>candidate.id===id);
+  const options=item?.kind==='video'&&['hls','dash'].includes(item.format)?source.filter(videoQualityAllowed):source;
+  qualityLists.set(id,options);
+  const chosen=quality.get(id);
+  if(chosen!==undefined&&!options.some(option=>String(option.id)===String(chosen)))quality.delete(id);
+ }
+}
+function persistVideoMinimum(){chrome.storage.local.set({[videoMinimumStorageKey]:videoMinimum}).catch(report);}
 function effectiveItem(item){return {...item,...(imageVariants.get(item.id)||{})};}
 function passesImageFilter(item){
  return imageAllowed(item,imageFilters());
@@ -104,13 +167,24 @@ function filtered(){return items.filter(i=>{
  if(needsVerification(i)||(i.kind==='video'&&i.association==='player'&&!i.available&&!i.url))return ['all','video'].includes($('kind').value);
  if(needsImageVariant(i))return ['all','image'].includes($('kind').value);
  const effective=effectiveItem(i);
- return (!webGeneral||MediaCore.webEligible(effective,0))&&MediaCore.visible(effective,{kind:$('kind').value,minWidth:$('min-width').value,minHeight:$('min-height').value});
+ return (!(effective.kind==='video'&&effective.width&&effective.height)||MediaCore.webEligible(effective,0,activeVideoMinimum()))&&MediaCore.visible(effective,{kind:$('kind').value,minWidth:$('min-width').value,minHeight:$('min-height').value});
 });}
 function selectedItems(){return filtered().filter(i=>i.available&&!needsVerification(i)&&!needsImageVariant(i)&&selected.has(i.id)).map(i=>{const variant=imageVariants.get(i.id);return {...i,...(variant||{}),id:variant?(webGeneral?variant.url:MediaCore.key(variant.url)):i.id,quality:quality.get(i.id)};});}
-async function loadQuality(item,button){button.disabled=true;button.textContent='Lendo…';try{let options=await StreamTools.inspect(item.url,item.format);if(webGeneral&&item.kind==='video')options=options.filter(q=>q.width>500&&q.height>500);if(!options.length)throw Error('Nenhuma qualidade confirmada acima de 500 × 500 px.');qualityLists.set(item.id,options);if(!quality.has(item.id))quality.set(item.id,options[0].id);renderGrid();}catch(e){button.textContent=e.message||'Qualidades indisponíveis';button.disabled=false;}}
+async function loadQuality(item,button){button.disabled=true;button.textContent='Lendo…';try{const source=await StreamTools.inspect(item.url,item.format);qualitySources.set(item.id,source);refreshVideoQualityLists();const options=qualityLists.get(item.id)||[];if(item.kind==='video'&&!options.length)throw Error(videoOptionsError(source));if(options.length&&!quality.has(item.id))quality.set(item.id,options[0].id);renderGrid();}catch(e){button.textContent=e.message||'Qualidades indisponíveis';button.disabled=false;}}
 function transferFor(item){
  const output=item.kind==='audio'&&!['mp3','m4a','audio-original'].includes($('video-format').value)?'audio-original':$('video-format').value;
  return transfers[MediaNativeStream.transferKey(item.url,output)];
+}
+async function readVideoDimensions(item){
+ let size=item.association==='player'?await askWorker('player-metadata',{tabId,documentId:item.documentId,player:item.player,url:item.url}).catch(()=>null):null;
+ if(!size?.width)size=await new Promise((resolve,reject)=>{
+  const video=document.createElement('video');let timer;
+  const finish=(result,error)=>{clearTimeout(timer);video.removeAttribute('src');video.load();error?reject(Error(error)):resolve(result);};
+  timer=setTimeout(()=>finish(null,'Não foi possível verificar as dimensões.'),12000);
+  video.onloadedmetadata=()=>finish({width:video.videoWidth,height:video.videoHeight});
+  video.onerror=()=>finish(null,'Não foi possível ler os metadados do vídeo.');video.preload='metadata';video.src=item.url;
+ });
+ return size;
 }
 function mediaState(item){
  if(starting.has(item.id))return {state:'starting',phase:'Iniciando…'};
@@ -147,20 +221,16 @@ async function verifyVideo(item){
       item.mp4Direct=confirmation.kind==='video'&&confirmation.format==='direct'&&confirmation.mime==='video/mp4';
      }
      if(['hls','dash'].includes(item.format)){
-      const options=(await StreamTools.inspect(item.url,item.format)).filter(q=>q.width>500&&q.height>500);
-      if(!options.length)throw Error('Nenhuma qualidade com dimensões verificadas acima de 500 × 500 px.');
+      const source=await StreamTools.inspect(item.url,item.format);qualitySources.set(item.id,source);refreshVideoQualityLists();
+      const options=qualityLists.get(item.id)||[];
+      if(!options.length)throw Error(videoOptionsError(source));
       qualityLists.set(item.id,options);quality.set(item.id,options[0].id);size=options[0];
       if(item.association==='observed-candidate')await StreamTools.resolve(item.url,item.format,options[0].id);
      }else{
-      size=item.association==='player'?await askWorker('player-metadata',{tabId,documentId:item.documentId,player:item.player,url:item.url}).catch(()=>null):null;
-      if(!size?.width)size=await new Promise((resolve,reject)=>{
-       const video=document.createElement('video');let timer;
-       const finish=(result,error)=>{clearTimeout(timer);video.removeAttribute('src');video.load();error?reject(Error(error)):resolve(result);};
-       timer=setTimeout(()=>finish(null,'Não foi possível verificar as dimensões.'),12000);
-       video.onloadedmetadata=()=>finish({width:video.videoWidth,height:video.videoHeight});
-       video.onerror=()=>finish(null,'Não foi possível ler os metadados do vídeo.');video.preload='metadata';video.src=item.url;
-      });
-      if(size.width<=500||size.height<=500)throw Error('O vídeo não ultrapassa 500 × 500 px.');
+      size=await readVideoDimensions(item);
+      item.width=size.width;item.height=size.height;
+      const minimum=activeVideoMinimum();
+      if(!MediaCore.webEligible({kind:'video',...size},0,minimum)){renderGrid();throw Error(`O vídeo não está acima de ${minimum} × ${minimum} px.`);}
      }
      if(tabId!==verifiedTab||!items.some(current=>current.id===item.id&&current.url===item.url))throw Error('A página mudou. Atualize a lista.');
      verifiedVideos.set(item.id,{url:item.url,width:size.width,height:size.height});item.width=size.width;item.height=size.height;fingerprint='';renderGrid();
@@ -206,7 +276,7 @@ function renderGrid(){
     };tile.append(button);
    }
   }
-  if(['hls','dash'].includes(item.format)){const options=qualityLists.get(item.id);if(options){let sel=document.createElement('select');sel.className='quality';sel.setAttribute('aria-label','Qualidade do vídeo');for(const q of options){let opt=document.createElement('option');opt.value=q.id;opt.textContent=q.label;sel.append(opt);}sel.value=quality.get(item.id)||options[0].id;sel.onchange=()=>quality.set(item.id,sel.value);tile.append(sel);}else{let b=document.createElement('button');b.className='text-button quality';b.textContent='Qualidade ▾';b.onclick=()=>loadQuality(item,b);tile.append(b);}}
+  if(['hls','dash'].includes(item.format)){const options=qualityLists.get(item.id);if(options?.length){let sel=document.createElement('select');sel.className='quality';sel.setAttribute('aria-label','Qualidade do vídeo');for(const q of options){let opt=document.createElement('option');opt.value=q.id;opt.textContent=q.label;sel.append(opt);}sel.value=quality.get(item.id)||options[0].id;sel.onchange=()=>quality.set(item.id,sel.value);tile.append(sel);}else if(qualitySources.has(item.id)){let notice=document.createElement('span');notice.className='meta';notice.textContent=videoOptionsError(qualitySources.get(item.id));tile.append(notice);}else{let b=document.createElement('button');b.className='text-button quality';b.textContent='Qualidade ▾';b.onclick=()=>loadQuality(item,b);tile.append(b);}}
   if(webGeneral&&item.available&&item.kind!=='image'&&['player','observed-candidate'].includes(item.association)&&!needsVerification(item)){
    const quick=document.createElement('button');
    quick.className='text-button quality';
@@ -249,13 +319,6 @@ function renderGrid(){
   }
   $('grid').append(tile);
  }
- const found=items.filter(item=>item.kind==='image'&&item.available&&(!item.interface||$('web-image-interface').checked));
- const status=$('image-hover-status');
- const message=!webGeneral||!['all','image'].includes($('kind').value)?'':
-  found.length&&!found.some(item=>passesImageFilter(effectiveItem(item)))?
-   'Nenhuma imagem verificada atende ao filtro. Diminua o tamanho mínimo ou verifique as resoluções.':
-   'Passe o mouse sobre uma imagem elegível para baixá-la.';
- if(status.textContent!==message)status.textContent=message;
  syncOverlay();
 }
 function setProgress(el,percent,indeterminate){if(indeterminate)el.removeAttribute('value');else el.value=Math.max(0,Math.min(100,percent||0));}
@@ -266,25 +329,32 @@ function renderState(){
  $('collect-detail').textContent=profile?`${state.posts||0} examinadas · ${state.mode==='feed'?(state.mediaCount||0):(items.length+(state.savedVideos||0))} mídias · ${(state.pending||[]).length} pendentes. ${state.current?'Post '+state.current+'. ':''}${state.stopReason||''} ${state.autoStatus||''}`:(state.stopReason||'Aguardando uma coleta.');
  $('profile-pending').textContent=(state.pending||[]).map(p=>`${p.id}: ${p.reason}`).join('\n')||'Nenhuma pendência.';$('errors').textContent=job?.errors?.join('\n')||'';
  $('feed-download').disabled=collecting;$('profile-scan').disabled=collecting;$('profile-download').disabled=collecting||!!(job&&['running','paused'].includes(job.status));$('collect-pause').disabled=!collecting;$('collect-pause').textContent=state.phase==='paused'?'Retomar coleta':'Pausar coleta';$('stop').disabled=!collecting;
+ const socialReady=items.some(item=>item.mseCapture===true||item.available&&item.url&&!needsVerification(item)&&!needsImageVariant(item));
+ $('social-discover').disabled=!socialCollector||collecting;
+ $('social-download-all').disabled=!socialCollector||collecting||!socialReady||!!(job&&['running','paused'].includes(job.status));
  $('download-file-actions').hidden=!job?.lastSavedPath&&!Number.isInteger(job?.lastDownloadId);
  $('open-download').hidden=!Number.isInteger(job?.lastDownloadId);
  $('retry-publication').hidden=!job?.lastPublicationId;
  const awaitingFallback=!!job?.current?.awaitingBrowserFallback;
+ const unknownStream=job?.current?.streamPending===true&&job?.current?.streamStatus==='unknown';
  $('browser-fallback-panel').hidden=!awaitingFallback;
+ $('stream-uncertain-panel').hidden=!unknownStream;
  $('fallback-detail').textContent=awaitingFallback
-  ?`${job.current.item?.label||'Esta mídia'} não pôde ser buscada pelo auxiliar local.${job.current.fallbackError?` Motivo: ${job.current.fallbackError}`:''} O navegador pode usar a sessão da página, mas poderá abrir o diálogo de destino.`
+  ?`${job.current.item?.label||'Esta mídia'} não foi confirmada no destino selecionado.${job.current.fallbackError?` Motivo: ${job.current.fallbackError}`:''} Você pode tentar a transferência temporária com publicação na pasta selecionada, escolher um destino no navegador só para este item, ou ignorá-lo. A preferência salva permanece intacta.`
   :'';
- const active=job&&['running','paused'].includes(job.status);$('download').disabled=!!active;$('download-as').disabled=!!active;$('download-pause').disabled=!active||awaitingFallback;$('cancel-download').disabled=!active;$('download-pause').textContent=awaitingFallback?'Aguardando escolha':job?.status==='paused'?'Retomar fila':'Pausar fila';
+ $('fallback-browser').disabled=awaitingFallback&&job?.current?.fallbackCanStage===false;
+ $('fallback-saveas').disabled=awaitingFallback&&job?.current?.fallbackCanBrowser===false;
+ const active=job&&['running','paused'].includes(job.status);$('download').disabled=!!active;$('download-as').disabled=!!active;$('download-pause').disabled=!active||awaitingFallback||unknownStream;$('cancel-download').disabled=!active;$('download-pause').textContent=unknownStream?'Verifique o destino':awaitingFallback?'Aguardando escolha':job?.status==='paused'?'Retomar fila':'Pausar fila';
  const processed=(job?.done||0)+(job?.failed||0),total=job?.total||0;setProgress($('download-progress'),total?100*processed/total:0,false);$('download-count').textContent=total?`${processed} / ${total}`:'—';
- const labels={running:'Baixando',paused:awaitingFallback?'Aguardando sua decisão':'Fila pausada',cancelled:'Fila cancelada',finished:'Fila finalizada'};$('download-state').textContent=job?`${labels[job.status]||job.status} · ${job.done} concluído(s), ${job.failed} falha(s).`:'Nenhuma fila ativa.';
+ const labels={running:'Baixando',paused:unknownStream?'Resultado não confirmado':awaitingFallback?'Aguardando sua decisão':'Fila pausada',cancelled:'Fila cancelada',finished:'Fila finalizada'};$('download-state').textContent=job?`${labels[job.status]||job.status} · ${job.done} concluído(s), ${job.failed} falha(s).`:'Nenhuma fila ativa.';
  let current=job?.current;const inspection=current?.inspection||job?.lastInspection;
  $('file-state').textContent=current?(current.total>0?`${current.phase}: ${current.completed||0} / ${current.total}`:(current.totalBytes>0?`${current.phase}: ${Math.round((current.bytes||0)*100/current.totalBytes)}%`:`${current.phase||'Processando'}…`)) : inspection?`Último arquivo: ${inspection.video?'vídeo · ':''}${inspection.audio?'áudio presente':inspection.audioExpected==='unknown'?'áudio não identificado na origem':'sem áudio'}${Number.isFinite(inspection.duration)?` · ${Math.round(inspection.duration)} s`:''}`:'';
 }
 function resetPage(){
- selected.clear();quality.clear();qualityLists.clear();verifiedVideos.clear();imageVariants.clear();
+ selected.clear();quality.clear();qualityLists.clear();qualitySources.clear();verifiedVideos.clear();imageVariants.clear();
  imageVariantLists.clear();imageVariantPending.clear();imageVariantErrors.clear();
  items=[];state={};playerItems=[];lastPlayerScan=0;fingerprint='';currentPageKey='';
- $('capture-status').hidden=true;$('action-status').hidden=true;
+ $('capture-status').hidden=true;$('action-status').hidden=true;$('social-collector-status').textContent='';
 }
 async function attachedSnapshot(){
  try{return await askTab('snapshot');}catch{}
@@ -313,6 +383,7 @@ async function refresh(){
    const next=saved||tabId||(await chrome.tabs.query({active:true,lastFocusedWindow:true}))[0]?.id;
    if(next!==tabId){tabId=next;resetPage();lastConnectAttempt=0;}
   }
+  await consumeContextVideoNotice().catch(()=>{});
   let snapshot, scannedItems=[], connectionError='';
   try{snapshot=await attachedSnapshot();}catch(error){connectionError=error.message||'';}
   const connection=$('connection-status');
@@ -320,10 +391,14 @@ async function refresh(){
   connection.textContent=snapshot?'':/permission|cannot access|host/i.test(connectionError)?
    'A extensão precisa de acesso a este site. Libere o acesso e clique em Atualizar aba ativa.':
    'Conectando à página. Se o painel continuar vazio, clique em Atualizar aba ativa.';
-  webGeneral=!!snapshot&&MediaAdapters.select(new URL(snapshot.url).hostname).id==='generic';
+  const adapterId=snapshot?MediaAdapters.select(new URL(snapshot.url).hostname).id:'';
+  webGeneral=adapterId==='generic';
+  socialCollector=['facebook','linkedin'].includes(adapterId);
+  $('instagram-tools').hidden=adapterId!=='instagram';
+  $('social-tools').hidden=!socialCollector;
   $('web-filter-info').hidden=!webGeneral;
   if(snapshot){
-   syncHoverSite(new URL(snapshot.url).hostname);
+   if(webGeneral||socialCollector)disableLegacyHover(new URL(snapshot.url).hostname);
    const pageKey=tabId+':'+snapshot.documentToken+':'+snapshot.url;
    if(currentPageKey&&currentPageKey!==pageKey)resetPage();
    currentPageKey=pageKey;
@@ -339,7 +414,9 @@ async function refresh(){
    if(webGeneral){const result=await askWorker('web-images',{tabId,step:'read'}).catch(()=>({frames:[]}));scannedItems=pageImages(result.frames);}
   }else{
    if(currentPageKey)resetPage();
-   syncHoverSite('');
+   $('instagram-tools').hidden=true;
+   $('social-tools').hidden=true;
+   $('web-filter-info').hidden=true;
    $('site').textContent='Aguardando a página';
   }
   const [,detect]=await Promise.all([refreshTransfers(),snapshot?askWorker('detected',{tabId}):{items:[]}]);
@@ -446,6 +523,32 @@ async function downloadPageImages(){
 }
 async function action(fn){$('action-status').hidden=true;try{await fn();await refresh();}catch(e){report(e);}}
 async function profileStart(autoDownload){selected.clear();fingerprint='';await askTab('profile-start',{limit:$('profile-limit').value,kind:$('profile-kind').value,autoDownload,skip:$('skip').checked,outputFormat:$('video-format').value});}
+async function discoverSocial(){
+ if(!socialCollector)throw Error('Abra uma página do Facebook ou LinkedIn.');
+ if(['running','paused'].includes(state.phase))throw Error('Já existe uma descoberta em andamento.');
+ $('social-collector-status').textContent='Procurando outras publicações acessíveis…';
+ await askTab('social-discover',{limit:200});
+}
+async function downloadSocialAll(){
+ if(!socialCollector)throw Error('Abra uma página do Facebook ou LinkedIn.');
+ const candidates=items.filter(item=>item.available&&item.url&&!needsVerification(item)&&!needsImageVariant(item));
+ const unique=[...new Map(candidates.map(item=>[item.url,item])).values()];
+ const captures=items.filter(item=>item.mseCapture===true),pending=items.filter(item=>!item.available&&!item.mseCapture).length;
+ if(!unique.length&&!captures.length)throw Error('Não há mídias disponíveis na lista atual. Use “Descobrir mais” para procurar outras.');
+ let captureResult={saved:0,skipped:0,failed:[]},captureError='',enqueueError='',queued=0;
+ if(captures.length){
+  try{captureResult=await askTab('social-capture',{ids:captures.map(item=>item.id),skip:$('skip').checked,outputFormat:$('video-format').value});}
+  catch(error){captureError=error.message||'Não foi possível processar os vídeos temporários.';}
+ }
+ if(unique.length&&!captureResult.cancelled){
+  try{await downloadMedia(unique,true);queued=unique.length;}
+  catch(error){enqueueError=error.message||'Não foi possível enfileirar as mídias diretas.';}
+ }
+ const issues=[captureError,enqueueError,...(captureResult.failed||[]).map(item=>item.error)].filter(Boolean);
+ $('social-collector-status').textContent=`${captureResult.saved||0} vídeo(s) temporário(s) salvo(s), ${captureResult.skipped||0} já baixado(s), ${queued} mídia(s) direta(s) enfileirada(s).${captureResult.cancelled?' A fila foi cancelada antes dos demais itens.':''}${issues.length?` Resultado parcial: ${issues[0]}`:''}${pending?` ${pending} outro(s) item(ns) seguem indisponíveis.`:''}`;
+}
+$('social-discover').onclick=()=>action(discoverSocial);
+$('social-download-all').onclick=()=>action(downloadSocialAll);
 $('feed-download').onclick=()=>action(()=>askTab('feed-start',{skip:false,outputFormat:$('video-format').value}));$('profile-scan').onclick=()=>action(()=>profileStart(false));$('profile-download').onclick=()=>action(()=>profileStart(true));$('collect-pause').onclick=()=>action(()=>askTab('pause'));$('stop').onclick=()=>action(()=>askTab('stop'));
 $('refresh').onclick=()=>action(async()=>{
  const browserWindow=await chrome.windows.getLastFocused({windowTypes:['normal']});
@@ -461,9 +564,12 @@ $('web-images-cancel').onclick=()=>{if(imageWalk)imageWalk.cancelled=true;};
 $('web-image-interface').addEventListener('input',renderGrid);
 $('web-image-filter').addEventListener('input',()=>{updateImageSize();renderGrid();});
 $('web-image-size').addEventListener('input',()=>{updateImageSize();renderGrid();});updateImageSize();
+$('web-video-size').addEventListener('input',()=>{videoMinimum=normalizeVideoMinimum($('web-video-size').value);updateVideoMinimum();refreshVideoQualityLists();renderGrid();});
+$('web-video-size').addEventListener('change',persistVideoMinimum);updateVideoMinimum();
 $('select-all').onclick=()=>{let vis=filtered().filter(i=>i.available&&!needsVerification(i)&&!needsImageVariant(i)),clear=vis.length&&vis.every(i=>selected.has(i.id));for(const i of vis)clear?selected.delete(i.id):selected.add(i.id);renderGrid();};
 $('enable-capture').onclick=()=>action(async()=>{await askWorker('web-capture-enable',{tabId});$('capture-status').hidden=false;$('capture-status').textContent='Captura ativa. Reabra o player nesta página e inicie a reprodução.';lastPlayerScan=0;});
 async function downloadMedia(chosen,quick=false,again=false,destination){
+ await videoMinimumReady;
  const captures=chosen.filter(item=>item.capture);
  if(webGeneral){
   await Promise.all(chosen.filter(item=>item.association==='observed-candidate'&&!item.capture).map(async item=>{
@@ -478,17 +584,28 @@ async function downloadMedia(chosen,quick=false,again=false,destination){
    item.mp4Direct=confirmation.mp4===true&&item.format==='direct';
    item.expectedBytes=confirmation.expectedBytes;
   }));
-  for(const item of chosen.filter(i=>i.kind==='video'&&['hls','dash'].includes(i.format))){
-   const options=await StreamTools.inspect(item.url,item.format);
-   if(!options.length&&item.format==='hls'&&item.quality===undefined)continue;
-   const eligible=options.filter(q=>q.width>500&&q.height>500);
-   if(!eligible.length)throw Error('Nenhuma qualidade confirmada acima de 500 × 500 px.');
-   if(item.quality!==undefined&&!eligible.some(q=>q.id===item.quality))throw Error('A qualidade selecionada saiu do manifesto. Atualize a lista.');
-   item.quality??=eligible[0].id;
+  for(const item of chosen.filter(i=>i.kind==='video'&&!i.capture&&!['hls','dash'].includes(i.format))){
+   const cached=verifiedVideos.get(item.id);
+   const size=cached?.url===item.url?cached:await readVideoDimensions(item);
+   const minimum=activeVideoMinimum();
+   if(!MediaCore.webEligible({kind:'video',...size},0,minimum))throw Error(`O vídeo não está acima de ${minimum} × ${minimum} px.`);
+   item.width=size.width;item.height=size.height;
   }
  }
+ for(const item of chosen.filter(i=>i.kind==='video'&&['hls','dash'].includes(i.format))){
+  const source=await StreamTools.inspect(item.url,item.format);qualitySources.set(item.id,source);refreshVideoQualityLists();
+  const eligible=qualityLists.get(item.id)||[];
+  if(!eligible.length)throw Error(videoOptionsError(source));
+  if(item.quality!==undefined&&!eligible.some(q=>String(q.id)===String(item.quality)))throw Error('A qualidade selecionada saiu do filtro atual. Atualize a qualidade antes de baixar.');
+  item.quality??=eligible[0].id;
+ }
+ if(!webGeneral)for(const item of chosen.filter(i=>i.kind==='video'&&!i.capture&&!['hls','dash'].includes(i.format))){
+  const size={width:Number(item.width),height:Number(item.height)},minimum=activeVideoMinimum();
+  if(!hasVerifiedVideoDimensions(size))throw Error(videoDimensionsUnavailableError());
+  if(!MediaCore.webEligible({kind:'video',...size},0,minimum))throw Error(`O vídeo não está acima de ${minimum} × ${minimum} px.`);
+ }
  if(captures.length){if(chosen.length!==1)throw Error('Baixe uma fonte temporária por vez.');await askWorker('web-capture-run',{tabId,frameId:captures[0].frameId,documentId:captures[0].documentId,player:captures[0].player,source:captures[0].source,outputFormat:$('video-format').value,destination});}
- else await askWorker(quick?'enqueue':'download',{items:chosen,skip:again?false:$('skip').checked,outputFormat:$('video-format').value,useNative:!quick&&$('use-native').checked,destination});
+ else await askWorker(quick?'enqueue':'download',{tabId,items:chosen,skip:again?false:$('skip').checked,outputFormat:$('video-format').value,useNative:!quick&&$('use-native').checked,destination});
 }
 $('download').onclick=()=>action(()=>downloadMedia(selectedItems()));
 $('download-as').onclick=()=>action(async()=>{
@@ -500,6 +617,7 @@ $('download-as').onclick=()=>action(async()=>{
 });
 $('retry-publication').onclick=()=>action(()=>askWorker('destination-retry',{id:job?.lastPublicationId}));
 $('fallback-browser').onclick=()=>action(()=>askWorker('browser-fallback-confirm'));
+$('fallback-saveas').onclick=()=>action(()=>askWorker('browser-save-as-confirm'));
 $('ignore-fallback').onclick=()=>action(()=>askWorker('ignore-fallback-item'));
 $('download-pause').onclick=()=>action(()=>askWorker('pause'));$('cancel-download').onclick=()=>action(()=>askWorker('cancel'));$('clear-history').onclick=()=>action(async()=>{await askWorker('history-clear');fingerprint='';});
 let canOpenFile=false;
@@ -527,20 +645,22 @@ $('download-notifications').onchange=event=>{
  }).catch(error=>{control.checked=false;report(error);});
 };
 for(const id of ['web-image-interface','web-image-filter','web-image-size','min-width','min-height'])
- $(id).addEventListener('change',persistHoverFilters);
-chrome.storage.local.get(['webHoverOptions','webHoverDisabled']).then(settings=>{
+ $(id).addEventListener('change',persistImageFilters);
+chrome.storage.local.get(['webHoverOptions']).then(settings=>{
  const filters=settings.webHoverOptions;
  if(filters){
   $('web-image-filter').checked=!!filters.minimum;
-  const sizeIndex=imageSizes.indexOf(filters.minimum);
-  if(sizeIndex>=0)$('web-image-size').value=sizeIndex;
+  $('web-image-size').value=imageSizeIndex(filters.minimum);
   $('min-width').value=filters.minWidth||'';
   $('min-height').value=filters.minHeight||'';
   $('web-image-interface').checked=filters.includeInterface===true;
  }
- hoverDisabled=settings.webHoverDisabled||{};
- syncHoverSite(hoverHost);
  updateImageSize();
  renderGrid();
 }).catch(report);
+videoMinimumReady=chrome.storage.local.get(videoMinimumStorageKey).then(async settings=>{
+ const saved=settings[videoMinimumStorageKey],normalized=normalizeVideoMinimum(saved);videoMinimum=normalized;
+ if(saved!==undefined&&saved!==normalized)await chrome.storage.local.set({[videoMinimumStorageKey]:normalized});
+ updateVideoMinimum();renderGrid();return normalized;
+}).catch(error=>{report(error);return videoMinimum;});
 refreshDestination().catch(report);refreshTransfers();refresh();setInterval(()=>{refreshTransfers();refresh();},1500);

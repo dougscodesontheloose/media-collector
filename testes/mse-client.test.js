@@ -7,7 +7,7 @@ const path = require('node:path');
 function setup(statuses, isStopped = () => false, chunks = [new Uint8Array([1,2,3])]) {
   const calls = [];
   let listener;
-  const video = {currentSrc:'blob:current',isConnected:true};
+  const video = {currentSrc:'blob:current',isConnected:true,videoWidth:1280,videoHeight:720};
   const window = {
     addEventListener(_type, fn) { listener = fn; },
     postMessage(request) {

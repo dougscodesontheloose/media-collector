@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Media Collector",
-  "version": "5.3.0",
+  "version": "5.5.0",
   "description": "Colete fotos e v\u00eddeos na aba aberta, com processamento local.",
   "permissions": [
     "scripting",
@@ -138,6 +138,38 @@
       ],
       "css": [
         "reddit-inline.css"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://facebook.com/*",
+        "https://*.facebook.com/*",
+        "https://linkedin.com/*",
+        "https://*.linkedin.com/*"
+      ],
+      "js": [
+        "mse-observer.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://facebook.com/*",
+        "https://*.facebook.com/*",
+        "https://linkedin.com/*",
+        "https://*.linkedin.com/*"
+      ],
+      "js": [
+        "core.js",
+        "adapters.js",
+        "inline-source.js",
+        "mse-client.js",
+        "social-inline.js"
+      ],
+      "css": [
+        "social-inline.css"
       ],
       "run_at": "document_idle"
     }
