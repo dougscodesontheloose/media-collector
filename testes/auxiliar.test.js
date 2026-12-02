@@ -27,7 +27,7 @@ test('fila encaminha faixas ao auxiliar e registra sucesso verificado', async ()
  context.importScripts=file=>vm.runInContext(fs.readFileSync(path.join(__dirname,'..',file),'utf8'),context);
  vm.runInContext(fs.readFileSync(path.join(__dirname,'..','background.js'),'utf8'),context);
  const call=(action,extra={})=>new Promise(resolve=>handlers.message({target:'worker',action,...extra},{},resolve));
- const response=await call('download',{useNative:true,outputFormat:'mp4',items:[{id:'a',kind:'video',url:'https://media.test/clip.mp4',site:'site.test',available:true,duration:2,width:1280,height:720}]});
+ const response=await call('download',{useNative:true,outputFormat:'mp4',items:[{id:'a',kind:'video',url:'https://media.test/clip.mp4',site:'site.test',available:true,duration:2,width:1280,height:720,expectedAudio:true}]});
  assert.ok(response.ok,response.error);assert.equal(request.action,'start');assert.equal(request.id,'token');
  assert.match(request.filename,/^site\.test-video-[a-f0-9]{8}\.mp4$/);assert.equal(request.tracks[0][0].url,'https://media.test/clip.mp4');
  portHandler({id:'token',event:'done',duration:2,hasAudio:true,hasVideo:true});

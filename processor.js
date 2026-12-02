@@ -3,8 +3,6 @@ let active=null;
 const cap=512*1024*1024;
 const send = message => chrome.runtime.sendMessage({target:'worker',...message}).catch(()=>{});
 const delay = ms => new Promise(r=>setTimeout(r,ms));
-const audioOutputs = new Set(['mp3','m4a','audio-original']);
-
 // ffprobe in the bundled wasm may return a nonzero code even when it writes JSON.
 // Treat a parseable report as authoritative, and fail if required fields are absent.
 async function probe(ffmpeg, input, report) {
@@ -18,32 +16,6 @@ async function probe(ffmpeg, input, report) {
 function sourceDuration(report) {
  const values=[report.format?.duration,...report.streams.map(stream=>stream.duration)].map(Number).filter(value=>Number.isFinite(value)&&value>0);
  return values.length?Math.max(...values):null;
-}
-function outputSpec(task, inputs) {
- const mode=task.item.output||'mp4',audioOnly=audioOutputs.has(mode);
- const streams=inputs.flatMap(input=>input.streams);
- const video=streams.find(stream=>stream.codec_type==='video');
- const audio=streams.find(stream=>stream.codec_type==='audio');
- if(audioOnly&&!audio)throw Error('Nenhuma faixa de áudio foi identificada na mídia.');
- if(!audioOnly&&!video)throw Error('Nenhuma faixa de vídeo foi identificada na mídia.');
- if(mode==='mp3')return {extension:'mp3',mime:'audio/mpeg',audioOnly,codec:['-c:a','libmp3lame','-b:a','192k']};
- if(mode==='m4a')return {extension:'m4a',mime:'audio/mp4',audioOnly,codec:['-c:a','aac','-b:a','192k']};
- if(mode==='audio-original'){
-  const formats={aac:['m4a','audio/mp4'],mp3:['mp3','audio/mpeg'],opus:['ogg','audio/ogg'],vorbis:['ogg','audio/ogg'],flac:['flac','audio/flac'],pcm_s16le:['wav','audio/wav']};
-  const selected=formats[audio.codec_name];
-  if(!selected)throw Error('O formato original do áudio não pode ser salvo com segurança. Escolha MP3 ou M4A.');
-  return {extension:selected[0],mime:selected[1],audioOnly,codec:['-c:a','copy']};
- }
- if(mode==='webm')return {extension:'webm',mime:'video/webm',audioOnly:false,codec:['-c:v','libvpx','-deadline','realtime','-cpu-used','8','-c:a','libvorbis']};
- if(mode==='original'){
-  const kind=inputs[0].format?.format_name||'';
-  if(/(?:^|,)mov(?:,|$)|(?:^|,)mp4(?:,|$)/.test(kind))return {extension:'mp4',mime:'video/mp4',audioOnly:false,codec:['-c','copy']};
-  if(/(?:^|,)webm(?:,|$)/.test(kind))return {extension:'webm',mime:'video/webm',audioOnly:false,codec:['-c','copy']};
-  if(/(?:^|,)matroska(?:,|$)/.test(kind))return {extension:'mkv',mime:'video/x-matroska',audioOnly:false,codec:['-c','copy']};
-  throw Error('O contêiner original não foi identificado com segurança. Escolha MP4 ou WebM.');
- }
- if(video.codec_name==='h264'&&video.pix_fmt==='yuv420p'&&(!audio||audio.codec_name==='aac'))return {extension:'mp4',mime:'video/mp4',audioOnly:false,codec:['-c','copy']};
- return {extension:'mp4',mime:'video/mp4',audioOnly:false,codec:['-c:v','libx264','-preset','ultrafast','-c:a','aac']};
 }
 async function checkpoint(task){while(task.paused&&!task.cancelled)await delay(250);if(task.cancelled)throw Error('Processamento cancelado.');}
 async function run(task){
@@ -69,9 +41,9 @@ async function run(task){
   await checkpoint(task);for(let i=0;i<files.length;i++)await task.ffmpeg.writeFile(`input${i}`,files[i]);
   const reports=[];
   for(let i=0;i<files.length;i++)reports.push(await probe(task.ffmpeg,`input${i}`,`source${i}.json`));
-  const spec=outputSpec(task,reports),sources=reports.flatMap(report=>report.streams);
+  const spec=MediaOutputPolicy.outputSpec(task,reports),sources=reports.flatMap(report=>report.streams);
   const sourceAudio=sources.some(stream=>stream.codec_type==='audio');
-  if(task.item.expectedAudio===true&&!sourceAudio)throw Error('A faixa de áudio esperada não foi encontrada.');
+  MediaOutputPolicy.validateAudioPresence(task.item,sources,spec.audioOnly);
   const args=['-i','input0'];
   if(files.length>1)args.push('-i','input1');
   if(spec.audioOnly){
@@ -113,14 +85,22 @@ async function run(task){
   const output=await task.ffmpeg.readFile(out);
   if(!output.byteLength)throw Error('O arquivo processado ficou vazio.');
   task.blobUrl=URL.createObjectURL(new Blob([output],{type:spec.mime}));
-  const inspection={duration,video:hasVideo,audio:hasAudio,audioExpected:sourceAudio?'present':task.item.expectedAudio===false?'absent':'unknown'};
+  const inspection={duration,video:hasVideo,audio:hasAudio,audioExpected:sourceAudio?'present':'absent'};
   await send({action:'stream-ready',token:task.token,blobUrl:task.blobUrl,extension:spec.extension,mime:spec.mime,inspection});
  }catch(error){await send({action:'stream-error',token:task.token,error:error?.name==='AbortError'?'Processamento cancelado.':(error?.message||String(error))});if(active===task)active=null;}
  finally{if(task.ffmpeg)task.ffmpeg.terminate();}
 }
 chrome.runtime.onMessage.addListener((message,_sender,reply)=>{
  if(message?.target!=='processor')return;
- if(message.action==='native-resolve'){
+ if(message.action==='inspect-stream'){
+  (async()=>{
+   try{
+    const source=await StreamTools.inspect(message.url,message.format);
+    reply({qualities:source,expectedAudio:source.expectedAudio});
+   }catch(e){reply({error:e.message||'Não foi possível confirmar as faixas do manifesto.'});}
+  })();
+  return true;
+ }else if(message.action==='native-resolve'){
   (async()=>{
    try{
     const item=message.item;

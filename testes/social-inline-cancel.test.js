@@ -18,19 +18,22 @@ function fakeImage(src){
   getBoundingClientRect(){return {width:200,height:200,left:0,top:0,right:200,bottom:200};}};
 }
 
-async function runBatch(cancelledByUser){
+async function runBatch(cancelledByUser,changeSlideDuringCapture=false){
  const videos=[fakeVideo('blob:first'),fakeVideo('blob:second'),fakeVideo('https://cdn.example/direct.mp4')];
  const image=fakeImage('https://cdn.example/photo.jpg');
  const media=[...videos,image],postUrl='https://www.facebook.com/douglas/posts/12345/';
  const anchor={href:postUrl,getAttribute(name){return name==='href'?postUrl:null;}};
+ let slide='Slide 1 of 2';
+ const slideLabel={getAttribute(name){return name==='aria-label'?slide:null;},title:''},controlLabel={getAttribute(name){return name==='aria-label'?'Next':null;},title:''};
  const listeners={},notices=[],messages=[],scope={isConnected:true,
   classList:{add(){},remove(){}},matches(){return false;},closest(){return null;},contains(element){return media.includes(element);},
   getAttribute(name){return name==='data-pagelet'?'FeedUnit_12345':null;},
   getBoundingClientRect(){return {width:500,height:500,left:0,top:0,right:500,bottom:500};},
   querySelectorAll(selector){
    if(selector==='a[href]')return [anchor];
-   if(selector==='img,video')return media;
+   if(selector==='img,video'||selector==='img,video,iframe')return media;
    if(selector==='video')return videos;
+   if(selector.includes('aria-label')||selector.includes('aria-roledescription'))return [slideLabel,controlLabel];
    return [];
   },append(button){this.button=button;}
  };
@@ -47,7 +50,7 @@ async function runBatch(cancelledByUser){
    bestSource(raw){return raw||'';},key(url){const value=new URL(url);value.hash='';return value.href;}},
   MediaAdapters:{select(){return{id:'facebook'};}},
   MediaInline:{retry:'A mídia mudou.',sourceOf(video){return video.currentSrc||video.src;},confirm:async item=>item,errorMessage(error){return error?.message||'Falha';}},
-  MediaCapture:{async download(){context.captureCalls++;throw Error('erro local de captura');}},captureCalls:0,
+  MediaCapture:{async download(...args){context.captureCalls++;if(changeSlideDuringCapture){slide='Slide 2 of 2';args[7]?.();}throw Error('erro local de captura');}},captureCalls:0,
   chrome:{runtime:{async sendMessage(message){messages.push(message);if(message.action==='status')return messages.filter(item=>item.action==='status').length===1?{job:null}:{job:{status:'cancelled',cancelledByUser}};return{ok:true};}}}
  };
  context.globalThis=context;
@@ -72,4 +75,39 @@ test('falha local sem marcador de cancelamento mantém a continuação parcial',
  const enqueue=result.messages.find(message=>message.action==='enqueue');
  assert.ok(enqueue);assert.equal(enqueue.items.length,2,'foto e vídeo direto elegíveis ainda podem ser enfileirados');
  assert.match(result.notices.at(-1),/Resultado parcial/);
+});
+
+test('Facebook interrompe a captura MSE se o slide mudar enquanto aguarda os trechos',async()=>{
+ const result=await runBatch(false,true);
+ assert.equal(result.captureCalls,1);
+ assert.equal(result.messages.filter(message=>message.action==='enqueue').length,0,
+  'a publicação não deve enfileirar outras mídias depois que a validação do slide falhar');
+ assert.match(result.notices.at(-1),/mídia mudou|publicação mudou/i);
+});
+
+test('Facebook localiza post e player através de um shadow root aberto',()=>{
+ const postUrl='https://www.facebook.com/douglas/posts/12345/';
+ const anchor={href:postUrl,getAttribute(name){return name==='href'?postUrl:null;}};
+ const scope={isConnected:true,tagName:'ARTICLE',matches(selector){return selector==='[data-pagelet^="FeedUnit_"]';},
+  closest(selector){return selector.includes('data-pagelet')?this:null;},getAttribute(name){return name==='data-pagelet'?'FeedUnit_12345':null;},
+  querySelectorAll(selector){return selector==='*'?[host]:selector==='a[href]'?[anchor]:[];}};
+ const shadow={host:null,querySelectorAll(selector){return selector==='*'?[video]:selector.includes('img')&&selector.includes('video')?[video]:[];}};
+ const host={shadowRoot:shadow,closest(selector){return selector.includes('data-pagelet')?scope:null;},querySelectorAll(){return[];},getRootNode(){return document;}};
+ shadow.host=host;
+ const video={tagName:'VIDEO',currentSrc:'https://cdn.example/video.mp4',src:'https://cdn.example/video.mp4',videoWidth:1280,videoHeight:720,
+  mediaKeys:null,isConnected:true,ended:false,readyState:4,getAttribute(name){return name==='src'?this.src:null;},
+  closest(){return null;},getRootNode(){return shadow;},querySelectorAll(){return[];},getBoundingClientRect(){return{width:320,height:180,left:0,top:0,right:320,bottom:180};}};
+ const document={baseURI:postUrl,documentElement:{},body:{append(){}},querySelectorAll(){return[];},querySelector(){return null;}};
+ const context={document,location:{href:postUrl,hostname:'www.facebook.com',origin:'https://www.facebook.com',pathname:'/douglas/posts/12345/'},
+  window:{innerWidth:1000,innerHeight:1000,addEventListener(){},navigation:null},innerWidth:1000,innerHeight:1000,
+  getComputedStyle(){return{display:'block',visibility:'visible',opacity:'1'};},URL,Map,Set,
+  MutationObserver:class{observe(){}},setTimeout(){return 1;},clearTimeout(){},
+  MediaCore:{absolute(raw,base){try{const value=new URL(raw,base);return /^https?:$/.test(value.protocol)?value.href:null;}catch{return null;}},
+   bestSource(raw){return raw||'';},key(url){return new URL(url).href;}},
+  MediaAdapters:{select(){return{id:'facebook'};}},MediaInline:{sourceOf(el){return el.currentSrc;}}};
+ context.globalThis=context;
+ vm.runInContext(source,vm.createContext(context));
+ const proof=context.MediaCollectorSocial.contextForPlayer(video);
+ assert.equal(proof.postUrl,postUrl);
+ assert.ok(proof.slideIdentity);
 });

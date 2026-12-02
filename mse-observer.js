@@ -137,8 +137,10 @@
   }
   const videos=rec.tracks.filter(t=>/^video\//i.test(t.mime)),audios=rec.tracks.filter(t=>/^audio\//i.test(t.mime));
   if(videos.length!==1||audios.length>1||videos.length+audios.length!==rec.tracks.length)return respond({error:'As faixas do vídeo são ambíguas; não é possível identificar áudio e vídeo com segurança.'});
-  const embedded=/mp4a|opus|vorbis/i.test(videos[0].mime);if(embedded&&audios.length)return respond({error:'Há múltiplas fontes de áudio; não é possível determinar qual corresponde ao vídeo.'});
-  if(!embedded&&!audios.length)return respond({error:'Não foi possível confirmar a faixa de áudio deste vídeo.'});
-  const tracks=[...rec.tracks].sort((a,b)=>(/^video\//i.test(b.mime)?1:0)-(/^video\//i.test(a.mime)?1:0)).map(t=>({mime:t.mime,chunks:t.chunks}));rec.updated=Date.now();respond({duration,tracks});
+  const embedded=/mp4a|opus|vorbis|ac-3|ec-3/i.test(videos[0].mime);if(embedded&&audios.length)return respond({error:'Há múltiplas fontes de áudio; não é possível determinar qual corresponde ao vídeo.'});
+  const codecs=videos[0].mime.match(/codecs\s*=\s*["']([^"']+)["']/i)?.[1];
+  const expectedAudio=embedded||audios.length>0?true:codecs?false:null;
+  if(expectedAudio===null)return respond({error:'Não foi possível confirmar a presença ou ausência de áudio deste vídeo.'});
+  const tracks=[...rec.tracks].sort((a,b)=>(/^video\//i.test(b.mime)?1:0)-(/^video\//i.test(a.mime)?1:0)).map(t=>({mime:t.mime,chunks:t.chunks}));rec.updated=Date.now();respond({duration,tracks,expectedAudio});
  });
 })();

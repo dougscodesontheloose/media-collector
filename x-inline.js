@@ -53,6 +53,12 @@
   return {id:info.post ? 'x:' + info.post + ':' + C.key(url) : C.key(url), kind, url,
    format, width:0, height:0, site:'x.com', ...info, available:true};
  }
+ function audioPresence(video){
+  if(video?.audioTracks&&Number.isInteger(video.audioTracks.length))return video.audioTracks.length>0;
+  if(typeof video?.mozHasAudio==='boolean')return video.mozHasAudio;
+  if(Number(video?.webkitAudioDecodedByteCount)>0)return true;
+  return null;
+ }
  function sourceOf(video) {
   if (!video) return null;
   const src = C.absolute(MediaInline.sourceOf(video),document.baseURI);
@@ -163,7 +169,7 @@
   if(visiblePosters.length&&!visiblePosters.includes(media.poster))return null;
   return {tweetId:media.tweetId,url,format,poster:media.poster,duration:Number.isFinite(media.duration)&&media.duration>0?media.duration:null,
    expectedBytes:Number.isSafeInteger(media.expectedBytes)&&media.expectedBytes>0?media.expectedBytes:undefined,
-   expectedAudio:media.expectedAudio===false?false:null};
+   expectedAudio:media.expectedAudio===true?true:media.expectedAudio===false?false:null};
  }
  function bridgeBindingCurrent(media,info,route,article,player,allVideos,posterVideo,initialPosters){
   if(!article.isConnected||location.href!==route||postInfo(article).postUrl!==info.postUrl||media?.tweetId!==info.post)return false;
@@ -252,7 +258,8 @@
        (video.currentSrc||video.src||'')===playerSource;
       const duration=bridgeMedia.duration||playerDuration(video);
       const selected={...item(info,'video',bridgeMedia.url,bridgeMedia.format),
-       width,height,duration,expectedBytes:bridgeMedia.expectedBytes,expectedAudio:bridgeMedia.expectedAudio};
+       width,height,duration,expectedBytes:bridgeMedia.expectedBytes,
+       expectedAudio:bridgeMedia.expectedAudio===true?true:bridgeMedia.expectedAudio===false?false:audioPresence(video)};
       const confirmed=await MediaInline.confirm(selected,()=>stillCurrent()&&playerSizeCurrent()&&!video?.mediaKeys,{
        sourceType:selected.format==='direct'?'video/mp4':''
       });
@@ -288,7 +295,7 @@
        const itemCurrent=()=>current()&&dimensionsStillCurrent()&&
         (selected.observed||sourceOf(video)?.url===selected.url);
        const confirmed=await MediaInline.confirm({...item(info,'video',selected.url,selected.format),
-        width,height,duration:selected.duration,expectedBytes:selected.expectedBytes},itemCurrent,{
+        width,height,duration:selected.duration,expectedBytes:selected.expectedBytes,expectedAudio:audioPresence(video)},itemCurrent,{
          observed:selected.observed,sourceType:selected.sourceType
         });
        if(!itemCurrent()||confirmed?.url!==selected.url)throw Error(MediaInline.retry);
