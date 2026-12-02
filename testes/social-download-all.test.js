@@ -9,7 +9,8 @@ const definition=/async function downloadSocialAll\(\)\{[\s\S]*?\n\}/.exec(panel
 assert.ok(definition,'downloadSocialAll should remain independently testable');
 
 function item(id,kind,dimensions={}){
- return {id,kind,url:`https://cdn.example/${id}.${kind==='video'?'mp4':'jpg'}`,available:true,...dimensions};
+ return {id,kind,url:`https://cdn.example/${id}.${kind==='video'?'mp4':'jpg'}`,available:true,
+  ...(kind==='video'?{expectedAudio:true}:{}),...dimensions};
 }
 
 async function run(site,items,captureResult={saved:0,skipped:0,failed:[]}){
@@ -21,7 +22,9 @@ async function run(site,items,captureResult={saved:0,skipped:0,failed:[]}){
   items,socialCollector:true,
   hasVerifiedVideoDimensions(option){return Number(option?.width)>0&&Number(option?.height)>0;},
   videoQualityAllowed(option){return Number(option.width)>500&&Number(option.height)>500;},
-  needsVerification(){return false;},needsImageVariant(){return false;},
+  audioKnown(option){return option?.expectedAudio===true||option?.expectedAudio===false;},
+  inspectableStream(option){return option?.kind==='video'&&['hls','dash'].includes(option.format)&&!!option.url;},
+  needsVerification(option){return option?.kind==='video'&&option?.format==='mse'&&option?.expectedAudio!==true&&option?.expectedAudio!==false;},needsImageVariant(){return false;},
   $(id){return dom[id];},
   async askTab(action){tabActions.push(action);return captureResult;},
   async downloadMedia(chosen,quick){queued.push({items:chosen.map(entry=>entry.id),quick});}
@@ -44,7 +47,21 @@ for(const site of ['facebook.com','linkedin.com']){
   assert.deepEqual(result.tabActions,[],'Baixar tudo não deve iniciar descoberta nem captura neste cenário');
   assert.equal(result.thresholdReady,1,'o limite persistido deve estar pronto antes da filtragem');
   assert.match(result.status,/3 vídeo\(s\) pulado\(s\)/);
-  assert.match(result.status,/dimensões não verificadas ou abaixo do limite atual/);
+  assert.match(result.status,/dimensões não confirmadas ou abaixo do limite atual/);
+ });
+
+ test(`${site}: vídeo direto com áudio desconhecido pode ser inspecionado no processamento`,async()=>{
+  const result=await run(site,[item('unknown-direct','video',{width:1280,height:720,expectedAudio:null,format:'direct',mp4Direct:true})]);
+  assert.deepEqual(result.queued,[{items:['unknown-direct'],quick:true}]);
+  assert.deepEqual(result.tabActions,[]);
+  assert.match(result.status,/1 mídia\(s\) direta\(s\) enfileirada\(s\)/);
+ });
+
+ test(`${site}: Baixar tudo deixa a validação do HLS/DASH ao leitor de manifestos`,async()=>{
+  const result=await run(site,[item('photo','image'),item('hls','video',{format:'hls',width:0,height:0,expectedAudio:null})]);
+  assert.deepEqual(result.queued,[{items:['photo','hls'],quick:true}]);
+  assert.deepEqual(result.tabActions,[]);
+  assert.doesNotMatch(result.status,/vídeo\(s\) pulado\(s\)/);
  });
 
  test(`${site}: somente vídeos inelegíveis não rejeitam o clique nem enfileiram`,async()=>{

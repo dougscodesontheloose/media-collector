@@ -13,7 +13,7 @@ const bridgeMedia={tweetId:'123',poster:'/ext_tw_video_thumb/123/pu/img/poster-a
  format:'direct',duration:12.5,expectedAudio:true};
 
 function setup({confirmMutation=null,detectedItems=[]}={}){
- const listeners=new Map(),messages=[];let request,resolveRequest,confirmCalls=0;
+ const listeners=new Map(),messages=[],confirmedItems=[];let request,resolveRequest,confirmCalls=0;
  const requestReady=new Promise(resolve=>{resolveRequest=resolve;});
  const article={isConnected:true,attrs:{},getAttribute(name){return this.attrs[name]||null;},
   setAttribute(name,value){this.attrs[name]=value;},removeAttribute(name){delete this.attrs[name];},
@@ -51,15 +51,18 @@ function setup({confirmMutation=null,detectedItems=[]}={}){
  const context=vm.createContext({document,window,location:{hostname:'x.com',origin:'https://x.com',href:'https://x.com/home'},
   URL,crypto,MediaCore:Core,MediaAdapters:{select:()=>({transform:value=>value})},
   MediaInline:{retry:'Mídia mudou durante a captura.',errorMessage:error=>error.message,sourceOf:()=>'',
-   async confirm(item,current){confirmCalls++;if(!current())throw Error('Mídia mudou antes da confirmação.');
+   async confirm(item,current){confirmCalls++;if(!current())throw Error('Mídia mudou antes da confirmação.');confirmedItems.push({...item});
     if(confirmMutation)confirmMutation(video,link,article);return item;}},
   MediaCapture:{},MutationObserver:class{observe(){}},
-  chrome:{runtime:{getURL:value=>value,async sendMessage(message){messages.push(message);return message.action==='detected'?{items:detectedItems}:{ok:true};}}},
+  chrome:{runtime:{getURL:value=>value,async sendMessage(message){messages.push(message);
+   if(message.action==='detected')return{items:detectedItems};
+   if(message.action==='video-threshold-get')return{videoMinimum:500};
+   return{ok:true};}}},
   setTimeout:(fn,ms)=>{const timer=setTimeout(fn,ms);if(ms>1000)timer.unref();return timer;},clearTimeout});
  vm.runInContext(fs.readFileSync(path.join(__dirname,'..','x-inline.js'),'utf8'),context);
  assert.equal(typeof group.button?.clickHandler,'function','botão do post deve ser instalado');
  group.button.clickHandler({isTrusted:true,preventDefault(){},stopPropagation(){}});
- return{article,group,seekbar,link,video,requestReady,listeners,messages,notices,getRequest:()=>request,
+ return{article,group,seekbar,link,video,requestReady,listeners,messages,notices,getRequest:()=>request,confirmedItems,
   confirmCalls:()=>confirmCalls,reply(media){const event={source:window,origin:'https://x.com',data:{
    channel:'__mc_traffic_query_response',id:request.id,media}};
    for(const fn of listeners.get('message')||[])fn(event);}};
@@ -71,14 +74,30 @@ async function waitForOutcome(h){
 }
 
 test('X enfileira o vídeo da ponte quando post, player e poster permanecem iguais',async()=>{
- const h=setup();await h.requestReady;h.reply(bridgeMedia);await waitForOutcome(h);
+ const h=setup();h.video.currentSrc='blob:x-mse-player';h.video.src='blob:x-mse-player';await h.requestReady;h.reply(bridgeMedia);await waitForOutcome(h);
  const enqueue=h.messages.find(message=>message.action==='enqueue');
  assert.ok(enqueue,`vídeo confirmado deve entrar na fila; aviso=${h.notices.at(-1)||'nenhum'}, confirmações=${h.confirmCalls()}`);
  assert.equal(enqueue.items.length,1);
  assert.equal(enqueue.items[0].kind,'video');
  assert.equal(enqueue.items[0].url,bridgeMedia.url);
+ assert.equal(enqueue.items[0].width,720);
+ assert.equal(enqueue.items[0].height,1280);
  assert.notEqual(enqueue.items[0].url,posterA);
  assert.equal(h.confirmCalls(),1,`aviso=${h.notices.at(-1)||'nenhum'}`);
+});
+
+test('X associa dimensões do player blob ao manifesto HLS da ponte antes de enfileirar',async()=>{
+ const hlsBridge={...bridgeMedia,url:'https://video.twimg.com/ext_tw_video/123/pl/master.m3u8',format:'hls'};
+ const h=setup();h.video.currentSrc='blob:x-mse-player';h.video.src='blob:x-mse-player';
+ await h.requestReady;h.reply(hlsBridge);await waitForOutcome(h);
+ const enqueue=h.messages.find(message=>message.action==='enqueue');
+ assert.ok(enqueue,`manifesto ligado ao player deve entrar na fila; aviso=${h.notices.at(-1)||'nenhum'}`);
+ assert.equal(enqueue.items[0].url,hlsBridge.url);
+ assert.notEqual(enqueue.items[0].url,h.video.currentSrc);
+ assert.equal(enqueue.items[0].width,720);
+ assert.equal(enqueue.items[0].height,1280);
+ assert.equal(h.confirmedItems[0].width,720);
+ assert.equal(h.confirmedItems[0].height,1280);
 });
 
 test('X escolhe manifesto HLS do poster quando as fontes MP4 observadas são fragmentos MSE',async()=>{
@@ -90,13 +109,49 @@ test('X escolhe manifesto HLS do poster quando as fontes MP4 observadas são fra
  const hls={id:'hls',kind:'video',url:'https://video.twimg.com/amplify_video/456/pl/master.m3u8',format:'hls',status:200};
  const h=setup({detectedItems:[low,high,audio,videoRendition,audioRendition,hls]});
  h.video.poster=posterC;
+ h.video.currentSrc='blob:x-mse-player';h.video.src='blob:x-mse-player';
  await h.requestReady;h.reply(null);await waitForOutcome(h);
  const enqueue=h.messages.find(message=>message.action==='enqueue');
  assert.ok(enqueue,`manifesto HLS do player deve entrar na fila; aviso=${h.notices.at(-1)||'nenhum'}`);
  assert.equal(enqueue.items.length,1);
  assert.equal(enqueue.items[0].url,hls.url);
  assert.equal(enqueue.items[0].kind,'video');
+ assert.notEqual(enqueue.items[0].url,h.video.currentSrc,'o manifesto observado deve permanecer separado do blob do player');
+ assert.equal(h.confirmedItems[0].width,720,'dimensões verificadas do player devem acompanhar o manifesto');
+ assert.equal(h.confirmedItems[0].height,1280,'dimensões verificadas do player devem acompanhar o manifesto');
+ assert.equal(enqueue.items[0].width,720,'o item enfileirado mantém a largura para a validação do worker');
+ assert.equal(enqueue.items[0].height,1280,'o item enfileirado mantém a altura para a validação do worker');
  assert.equal(h.confirmCalls(),1);
+});
+
+test('X bloqueia HLS observed se o tamanho do player mudar durante confirm sem mudar post ou poster',async()=>{
+ const hls={id:'hls',kind:'video',url:'https://video.twimg.com/amplify_video/456/pl/master.m3u8',format:'hls',status:200};
+ const h=setup({detectedItems:[hls],confirmMutation(video){video.videoHeight=640;}});
+ h.video.poster=posterC;h.video.currentSrc='blob:x-mse-player';h.video.src='blob:x-mse-player';
+ await h.requestReady;h.reply(null);await waitForOutcome(h);
+ assert.equal(h.confirmCalls(),1);
+ assert.equal(h.link.href,'https://x.com/alice/status/123');
+ assert.equal(h.video.poster,posterC);
+ assert.equal(h.messages.some(message=>message.action==='enqueue'),false,'dimensões diferentes após confirmação invalidam o candidato');
+});
+
+test('X mantém dimensões da URL direta quando o player ainda não expõe metadata',async()=>{
+ const direct={id:'direct',kind:'video',url:'https://video.twimg.com/amplify_video/456/vid/720x1280/complete.mp4',format:'direct',status:200};
+ const h=setup({detectedItems:[direct]});h.video.poster=posterC;
+ h.video.currentSrc='blob:x-mse-player';h.video.src='blob:x-mse-player';h.video.videoWidth=0;h.video.videoHeight=0;
+ await h.requestReady;h.reply(null);await waitForOutcome(h);
+ const enqueue=h.messages.find(message=>message.action==='enqueue');
+ assert.ok(enqueue,`dimensões da URL podem cobrir metadata ausente; aviso=${h.notices.at(-1)||'nenhum'}`);
+ assert.equal(enqueue.items[0].url,direct.url);
+ assert.equal(enqueue.items[0].width,720);assert.equal(enqueue.items[0].height,1280);
+});
+
+test('X não confirma HLS da ponte se o player associado ainda não tem dimensões verificáveis',async()=>{
+ const h=setup();h.video.currentSrc='blob:x-mse-player';h.video.src='blob:x-mse-player';
+ h.video.videoWidth=0;h.video.videoHeight=0;
+ await h.requestReady;h.reply({...bridgeMedia,url:'https://video.twimg.com/ext_tw_video/123/pl/master.m3u8',format:'hls'});await waitForOutcome(h);
+ assert.equal(h.confirmCalls(),0);
+ assert.equal(h.messages.some(message=>message.action==='enqueue'),false);
 });
 
 test('X aceita uma playlist de rendition isolada para validação posterior pelo resolvedor',async()=>{
@@ -200,4 +255,12 @@ test('X revalida post e poster depois da confirmação assíncrona',async()=>{
  const h=setup({confirmMutation(video){video.poster=posterB;}});await h.requestReady;h.reply(bridgeMedia);await waitForOutcome(h);
  assert.equal(h.confirmCalls(),1);
  assert.equal(h.messages.some(message=>message.action==='enqueue'),false,'mudança durante confirmação invalida a captura');
+});
+
+test('X não enfileira manifesto se as dimensões do player mudarem durante a confirmação',async()=>{
+ const h=setup({confirmMutation(video){video.videoWidth=500;}});
+ h.video.currentSrc='blob:x-mse-player';h.video.src='blob:x-mse-player';
+ await h.requestReady;h.reply({...bridgeMedia,url:'https://video.twimg.com/ext_tw_video/123/pl/master.m3u8',format:'hls'});await waitForOutcome(h);
+ assert.equal(h.confirmCalls(),1);
+ assert.equal(h.messages.some(message=>message.action==='enqueue'),false,'dimensões alteradas invalidam as do manifesto');
 });

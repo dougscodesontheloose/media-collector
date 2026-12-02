@@ -23,7 +23,13 @@
   const linkedPost=links.map(a=>publication(a.pathname)).find(Boolean);
   return {...(linkedPost||publication(location.pathname)||{post:'',postUrl:''}),page:authorIn(scope)};
  }
- function media(el,context){let video=el.tagName==='VIDEO';if(video&&el.mediaKeys)return null;let raw=video?(el.currentSrc||el.getAttribute('src')||el.querySelector('source[src]')?.src):C.bestSource(el.currentSrc||el.src,el.getAttribute('srcset'),document.baseURI);let url=C.absolute(raw,document.baseURI);if(!url)return null;if(video&&/[?&](range|bytestart|byteend)=/i.test(url))return null;let info=context||postInfo(el.closest('article,[role=dialog]')||document);return {id:info.post?`instagram:${info.post}:${C.key(url)}`:C.key(url),kind:video?'video':'image',url,format:/\.m3u8(?:[?#]|$)/i.test(url)?'hls':/\.mpd(?:[?#]|$)/i.test(url)?'dash':'direct',width:el.naturalWidth||el.videoWidth||0,height:el.naturalHeight||el.videoHeight||0,site:'instagram.com',...info,available:true};}
+ function audioPresence(video){
+  if(video.audioTracks&&Number.isInteger(video.audioTracks.length))return video.audioTracks.length>0;
+  if(typeof video.mozHasAudio==='boolean')return video.mozHasAudio;
+  if(Number(video.webkitAudioDecodedByteCount)>0)return true;
+  return null;
+ }
+ function media(el,context){let video=el.tagName==='VIDEO';if(video&&el.mediaKeys)return null;let raw=video?(el.currentSrc||el.getAttribute('src')||el.querySelector('source[src]')?.src):C.bestSource(el.currentSrc||el.src,el.getAttribute('srcset'),document.baseURI);let url=C.absolute(raw,document.baseURI);if(!url)return null;if(video&&/[?&](range|bytestart|byteend)=/i.test(url))return null;let info=context||postInfo(el.closest('article,[role=dialog]')||document);return {id:info.post?`instagram:${info.post}:${C.key(url)}`:C.key(url),kind:video?'video':'image',url,format:/\.m3u8(?:[?#]|$)/i.test(url)?'hls':/\.mpd(?:[?#]|$)/i.test(url)?'dash':'direct',width:el.naturalWidth||el.videoWidth||0,height:el.naturalHeight||el.videoHeight||0,expectedAudio:video?audioPresence(el):undefined,site:'instagram.com',...info,available:true};}
  async function confirmVideo(el,item,current){
   const typed=[...el.querySelectorAll('source[src]')].find(node=>node.src===item.url)?.type||'';
   return MediaInline.confirm(item,()=>el.isConnected&&current()&&

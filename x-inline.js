@@ -53,6 +53,12 @@
   return {id:info.post ? 'x:' + info.post + ':' + C.key(url) : C.key(url), kind, url,
    format, width:0, height:0, site:'x.com', ...info, available:true};
  }
+ function audioPresence(video){
+  if(video?.audioTracks&&Number.isInteger(video.audioTracks.length))return video.audioTracks.length>0;
+  if(typeof video?.mozHasAudio==='boolean')return video.mozHasAudio;
+  if(Number(video?.webkitAudioDecodedByteCount)>0)return true;
+  return null;
+ }
  function sourceOf(video) {
   if (!video) return null;
   const src = C.absolute(MediaInline.sourceOf(video),document.baseURI);
@@ -69,6 +75,13 @@
  }
  function checkProtection(video) {
   if (video?.mediaKeys) throw Error('Este vídeo usa proteção e não pode ser processado.');
+ }
+ async function verifyVideoDimensions(width,height){
+  const result=await chrome.runtime.sendMessage({target:'worker',action:'video-threshold-get'});
+  const minimum=result?.videoMinimum;
+  if(!Number.isInteger(minimum)||minimum<0)throw Error('Não foi possível verificar o limite global dos vídeos.');
+  if(width<=minimum||height<=minimum)
+   throw Error(`O vídeo tem ${width} × ${height} px e não supera o limite global de ${minimum} × ${minimum} px.`);
  }
  function assetKey(raw, poster) {
   try {
@@ -156,7 +169,7 @@
   if(visiblePosters.length&&!visiblePosters.includes(media.poster))return null;
   return {tweetId:media.tweetId,url,format,poster:media.poster,duration:Number.isFinite(media.duration)&&media.duration>0?media.duration:null,
    expectedBytes:Number.isSafeInteger(media.expectedBytes)&&media.expectedBytes>0?media.expectedBytes:undefined,
-   expectedAudio:media.expectedAudio===false?false:null};
+   expectedAudio:media.expectedAudio===true?true:media.expectedAudio===false?false:null};
  }
  function bridgeBindingCurrent(media,info,route,article,player,allVideos,posterVideo,initialPosters){
   if(!article.isConnected||location.href!==route||postInfo(article).postUrl!==info.postUrl||media?.tweetId!==info.post)return false;
@@ -237,13 +250,20 @@
       const stillCurrent=()=>bridgeBindingCurrent(bridgeMedia,info,route,article,player,allVideos,videos[0]||null,posterUrls);
       if(!stillCurrent())throw Error(MediaInline.retry);
       checkProtection(video);
+      const width=Number(video?.videoWidth)||0,height=Number(video?.videoHeight)||0;
+      if(!video||!width||!height)throw Error('Não foi possível confirmar as dimensões do player deste vídeo.');
+      await verifyVideoDimensions(width,height);
+      const playerSource=video.currentSrc||video.src||'';
+      const playerSizeCurrent=()=>video.isConnected&&video.videoWidth===width&&video.videoHeight===height&&
+       (video.currentSrc||video.src||'')===playerSource;
       const duration=bridgeMedia.duration||playerDuration(video);
       const selected={...item(info,'video',bridgeMedia.url,bridgeMedia.format),
-       duration,expectedBytes:bridgeMedia.expectedBytes,expectedAudio:bridgeMedia.expectedAudio};
-      const confirmed=await MediaInline.confirm(selected,()=>stillCurrent()&&!video?.mediaKeys,{
+       width,height,duration,expectedBytes:bridgeMedia.expectedBytes,
+       expectedAudio:bridgeMedia.expectedAudio===true?true:bridgeMedia.expectedAudio===false?false:audioPresence(video)};
+      const confirmed=await MediaInline.confirm(selected,()=>stillCurrent()&&playerSizeCurrent()&&!video?.mediaKeys,{
        sourceType:selected.format==='direct'?'video/mp4':''
       });
-      if(!stillCurrent()||confirmed?.url!==selected.url)throw Error(MediaInline.retry);
+      if(!stillCurrent()||!playerSizeCurrent()||confirmed?.url!==selected.url)throw Error(MediaInline.retry);
       items.push(confirmed);
      } else {
       let source = sourceOf(video) || await matchingSource(video,player,article);
@@ -257,16 +277,32 @@
       if(source){
        const selected={...source,duration:playerDuration(video)};
        const dimensions=directVariantDimensions(selected.url)||{};
+       const playerWidth=Number(video?.videoWidth)||0,playerHeight=Number(video?.videoHeight)||0;
+       const playerHasDimensions=playerWidth>0&&playerHeight>0;
+       const width=playerHasDimensions?playerWidth:dimensions.width||0;
+       const height=playerHasDimensions?playerHeight:dimensions.height||0;
+       if(!width||!height)throw Error('Não foi possível confirmar as dimensões do vídeo deste post.');
+       await verifyVideoDimensions(width,height);
+       const playerSource=video?.currentSrc||video?.src||'';
+       const dimensionsStillCurrent=()=>{
+        if(video&&(!video.isConnected||video.closest('article')!==article||
+         (video.currentSrc||video.src||'')!==playerSource))return false;
+        const liveWidth=Number(video?.videoWidth)||0,liveHeight=Number(video?.videoHeight)||0;
+        if(playerHasDimensions)return liveWidth===width&&liveHeight===height;
+        if(liveWidth>0||liveHeight>0)return liveWidth===width&&liveHeight===height;
+        return Number(dimensions.width)===width&&Number(dimensions.height)===height;
+       };
+       const itemCurrent=()=>current()&&dimensionsStillCurrent()&&
+        (selected.observed||sourceOf(video)?.url===selected.url);
        const confirmed=await MediaInline.confirm({...item(info,'video',selected.url,selected.format),
-        width:Number(video?.videoWidth)||dimensions.width||0,height:Number(video?.videoHeight)||dimensions.height||0,
-        duration:selected.duration,expectedBytes:selected.expectedBytes},()=>
-        current()&&(!video||video.isConnected&&video.closest('article')===article)&&
-        (selected.observed||sourceOf(video)?.url===selected.url),{
+        width,height,duration:selected.duration,expectedBytes:selected.expectedBytes,expectedAudio:audioPresence(video)},itemCurrent,{
          observed:selected.observed,sourceType:selected.sourceType
         });
+       if(!itemCurrent()||confirmed?.url!==selected.url)throw Error(MediaInline.retry);
        if(selected.observed&&(await matchingSource(video,player,article))?.url!==selected.url){
         throw Error(MediaInline.retry);
        }
+       if(!itemCurrent())throw Error(MediaInline.retry);
        items.push(confirmed);
       } else {
        if(!video)throw Error('Ainda não há uma fonte de vídeo confirmada para este post. Reabra a publicação e tente novamente.');

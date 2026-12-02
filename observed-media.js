@@ -71,5 +71,64 @@
   return [...found.values()];
  }
 
- globalThis.ObservedMedia={inspect,candidates,sourceKey};
+ // Binds a network response to a temporary player only when the document and
+ // frame contain one unambiguous active video player and one unambiguous
+ // confirmed video response. `responses` and `players` are ephemeral scan data;
+ // the proof intentionally contains no media URL or signed query parameters.
+ function bindUniqueTemporaryPlayer(record,responses,players){
+  if(typeof record?.documentId!=='string'||!record.documentId||!Number.isInteger(record.frameId))return null;
+  const media=inspect(record);
+  if(!media||media.kind!=='video'||!['hls','dash','direct'].includes(media.format)||record.protected===true)return null;
+
+  const sameContext=item=>item?.documentId===record.documentId&&item?.frameId===record.frameId;
+  const candidatesByKey=new Map();
+  for(const response of responses||[]){
+   if(!sameContext(response)||response.protected===true)continue;
+   const candidate=inspect(response);
+   if(!candidate||candidate.kind!=='video'||!['hls','dash','direct'].includes(candidate.format))continue;
+   candidatesByKey.set(sourceKey(response),{response,candidate});
+  }
+  if(candidatesByKey.size!==1||!candidatesByKey.has(sourceKey(record)))return null;
+
+  const activePlayers=(players||[]).filter(player=>sameContext(player)&&player?.kind==='video'&&
+   player?.association==='player'&&player?.active===true);
+  if(!activePlayers.length)return null;
+  const playerIds=new Set(activePlayers.map(player=>player?.player));
+  const rawSources=new Set(activePlayers.map(player=>player?.rawSource));
+  if(playerIds.size!==1||rawSources.size!==1)return null;
+  const player=activePlayers[0];
+  const rawSource=typeof player.rawSource==='string'?player.rawSource:'';
+  const playerId=typeof player.player==='string'?player.player:'';
+  if(!playerId||!/^blob:/i.test(rawSource)||player.protected===true||!!player.mediaKeys)return null;
+  const postUrl=typeof player.parentPostUrl==='string'&&player.parentPostUrl?player.parentPostUrl:
+   typeof player.postUrl==='string'?player.postUrl:'';
+  const postIdentity=typeof player.parentPostIdentity==='string'&&player.parentPostIdentity?player.parentPostIdentity:
+   typeof player.postIdentity==='string'?player.postIdentity:postUrl||record.page||'';
+  const slideIdentity=typeof player.parentSlideIdentity==='string'&&player.parentSlideIdentity?player.parentSlideIdentity:
+   typeof player.slideIdentity==='string'?player.slideIdentity:'';
+  const social=/(^|\.)(?:instagram|x|twitter|reddit|facebook|linkedin)\.com$/i.test(String(player.parentSite||player.site||''));
+  if(social&&(!postUrl||!slideIdentity))return null;
+
+  const selected=candidatesByKey.get(sourceKey(record));
+  return {
+   association:'player-source',
+   playerId,
+   playerSourceId:opaqueId(rawSource),
+   sourceId:opaqueId(sourceKey(selected.response)),
+   sourceOrigin:selected.candidate.origin,
+   documentId:record.documentId,
+   frameId:record.frameId,
+   postUrl:postUrl||record.page||'',
+   postIdentity,
+   slideIdentity,
+   ...(Number.isInteger(player.parentFrameId)?{parentFrameId:player.parentFrameId}:{}),
+   ...(typeof player.parentDocumentId==='string'?{parentDocumentId:player.parentDocumentId}:{}),
+   kind:selected.candidate.kind,
+   format:selected.candidate.format,
+   status:selected.candidate.status,
+   expectedBytes:selected.candidate.expectedBytes
+  };
+ }
+
+ globalThis.ObservedMedia={inspect,candidates,sourceKey,bindUniqueTemporaryPlayer};
 })();

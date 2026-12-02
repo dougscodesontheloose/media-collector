@@ -1,6 +1,6 @@
 # Segurança
 
-Media Collector 5.5.0 é uma candidata experimental para Chromium. A extensão pede acesso amplo a páginas HTTP e HTTPS para localizar mídia na web aberta. O auxiliar nativo é opcional e, quando instalado, pode acessar a rede pública e gravar arquivos no destino escolhido.
+Media Collector 6.0.0 é uma candidata experimental para Chromium. A extensão pede acesso amplo a páginas HTTP e HTTPS para localizar mídia na web aberta. O auxiliar nativo é opcional e, quando instalado, pode acessar a rede pública e gravar arquivos no destino escolhido. A validação de integração do Native Messaging e a escrita em pasta real ainda não foram concluídas nesta candidata.
 
 ## Controles e limites
 

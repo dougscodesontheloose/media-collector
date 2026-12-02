@@ -98,7 +98,7 @@
       const tab = await currentTab();
       if (tab?.id !== pageTabId || tab?.url !== pageUrl) throw Error('A página mudou. Analise a aba atual novamente.');
       const output = byId('video-format').value;
-      if (!['mp4', 'webm', 'mp3', 'm4a'].includes(output)) throw Error('Escolha MP4, WebM, MP3 ou M4A para o auxiliar.');
+      if (!['compatible', 'mp4', 'webm', 'mp3', 'm4a'].includes(output)) throw Error('Escolha um formato compatível com VLC, MP4, WebM, MP3 ou M4A para o auxiliar.');
       await globalThis.mediaCollectorVideoMinimumReady?.();
       const destinationState=await chrome.runtime.sendMessage({target:'worker',action:'destination-get'});
       const destination=destinationState?.destination;
@@ -108,7 +108,7 @@
       busy(true);
       const site=new URL(pageUrl).hostname;
       const kind=['mp3','m4a'].includes(output)?'audio':'video';
-      const filename=MediaCore.basename({url:pageUrl,site,kind,forceExtension:output});
+      const filename=MediaCore.basename({url:pageUrl,site,kind,forceExtension:output==='compatible'?'mp4':output});
       connect().postMessage({action:'page-download',id:activeId,analysisId,url:pageUrl,formatId:formats.value,videoMinimum:globalThis.mediaCollectorVideoMinimum?.()??500,
         destination:destination.token,output,filename,category:MediaCore.sourceFolder(site)});
     } catch (error) { busy(false); status.textContent = error.message; }

@@ -41,6 +41,26 @@ test('download Web bloqueia HLS/DASH sem opções dimensionadas verificáveis',(
  assert.match(panel,/if\(!eligible\.length\)throw Error\(videoOptionsError\(source\)\)/);
 });
 
+test('qualidade HLS/DASH escolhida preserva dimensões verificadas no item enfileirado',()=>{
+ const panel=read('panel.js'),start=panel.indexOf('function selectVideoQuality(item,eligible){');
+ const end=panel.indexOf('\n}',start);
+ assert.ok(start>=0&&end>start,'a seleção de qualidade deve compartilhar um helper testável');
+ const source=panel.slice(start,end+2);
+ const select=new Function('hasVerifiedVideoDimensions','videoDimensionsUnavailableError',`${source};return selectVideoQuality;`)(
+  option=>Number.isFinite(Number(option?.width))&&Number.isFinite(Number(option?.height))&&Number(option.width)>0&&Number(option.height)>0,
+  ()=>'Dimensões indisponíveis; não foi possível aplicar o filtro de vídeo.');
+ const selected={id:'hls-post',url:'https://cdn.test/video.m3u8',quality:'hd'};
+ const options=[{id:'hd',width:720,height:1280},{id:'sd',width:640,height:360}];
+ const result=select(selected,options);
+ assert.equal(result.id,'hd');assert.equal(selected.quality,'hd');
+ assert.equal(selected.width,720);assert.equal(selected.height,1280);
+ const automatic={id:'dash-post',url:'https://cdn.test/video.mpd'};
+ select(automatic,[{id:'720p',width:1280,height:720}]);
+ assert.equal(automatic.quality,'720p');assert.equal(automatic.width,1280);assert.equal(automatic.height,720);
+ assert.throws(()=>select({id:'missing-dims'},[{id:'unknown',width:0,height:0}]),/Dimensões indisponíveis/);
+ assert.match(panel,/selectVideoQuality\(item,eligible\)/,'downloadMedia precisa copiar a variante resolvida antes do enqueue');
+});
+
 test('qualidades HLS/DASH em cache são reavaliadas ao mover o slider e seleção inválida é limpa',()=>{
  const panel=read('panel.js'),start=panel.indexOf('function refreshVideoQualityLists(){'),end=panel.indexOf('\n}\n',start);
  assert.ok(start>=0&&end>start,'função de atualização do cache de qualidades precisa existir');

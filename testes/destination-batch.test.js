@@ -164,7 +164,7 @@ function photo(id) {
 
 function directVideo(id) {
   return {id: `video-${id}`, url: `https://cdn.instagram.com/${id}.mp4`, available: true,
-    kind: 'video', format: 'direct', mp4Direct: true, expectedBytes: 5, width: 720, height: 720,
+    kind: 'video', format: 'direct', output:'original', mp4Direct: true, expectedBytes: 5, expectedAudio: true, width: 720, height: 720,
     site: 'instagram.com', page: 'creator', post: 'POST123'};
 }
 

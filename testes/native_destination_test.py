@@ -49,6 +49,19 @@ class NativeDestinationTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "passos de 100"):
                 host.video_minimum({"videoMinimum": invalid})
 
+    def test_compatible_video_output_preserves_supported_containers_and_converts_unknown_codecs(self):
+        def info(container, video, audio=None):
+            streams = [{"codec_type": "video", "codec_name": video, "pix_fmt": "yuv420p"}]
+            if audio:
+                streams.append({"codec_type": "audio", "codec_name": audio})
+            return {"format": {"format_name": container}, "streams": streams}
+
+        self.assertEqual(host.compatible_video_output(info("matroska", "h264", "aac"), "direct", ".mkv"), ("mkv", True))
+        self.assertEqual(host.compatible_video_output(info("webm", "vp9", "opus"), "direct", ".webm"), ("webm", True))
+        self.assertEqual(host.compatible_video_output(info("mov,mp4", "h264", "aac"), "direct", ".mp4"), ("mp4", True))
+        self.assertEqual(host.compatible_video_output(info("matroska", "h264", "unknown"), "direct", ".mkv"), ("mp4", False))
+        self.assertEqual(host.compatible_video_output(info("mpegts", "unknown", "aac"), "hls", ".ts"), ("mp4", False))
+
     def choose(self, folder, remember):
         folder.mkdir()
         result = subprocess.CompletedProcess([], 0, stdout=str(folder) + "\n", stderr="")
@@ -160,6 +173,42 @@ class NativeDestinationTests(unittest.TestCase):
             with self.assertRaisesRegex(host.InvalidMedia, "ffprobe"):
                 host.publish_download(request)
         self.assertTrue(pathlib.Path(request["source"]).exists())
+
+    def test_video_staging_probes_unknown_audio_and_preserves_explicit_mismatch_checks(self):
+        request = {**self.staged(), "kind": "video", "expectedAudio": True}
+        report = {"format": {"duration": "5"}, "streams": [
+            {"codec_type": "video", "nb_read_packets": "1"},
+            {"codec_type": "audio", "nb_read_packets": "1"},
+        ]}
+        result = subprocess.CompletedProcess([], 0, stdout=json.dumps(report), stderr="")
+        with mock.patch.object(host, "binary", return_value="ffprobe"), mock.patch.object(host.subprocess, "run", return_value=result):
+            with open(request["source"], "rb") as staged_file:
+                host.verify_staged(staged_file, "fixture", request, request["filename"])
+            with open(request["source"], "rb") as staged_file:
+                host.verify_staged(staged_file, "fixture", {**request, "expectedAudio": None}, request["filename"])
+            with self.assertRaisesRegex(host.InvalidMedia, "faixas esperadas"):
+                with open(request["source"], "rb") as staged_file:
+                    host.verify_staged(staged_file, "fixture", {**request, "expectedAudio": False}, request["filename"])
+            for invalid in (0, 1, "true"):
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(host.InvalidMedia, "indicação de áudio é inválida"):
+                    with open(request["source"], "rb") as staged_file:
+                        host.verify_staged(staged_file, "fixture", {**request, "expectedAudio": invalid}, request["filename"])
+        no_audio = {"format": {"duration": "5"}, "streams": [{"codec_type": "video", "nb_read_packets": "1"}]}
+        no_audio_result = subprocess.CompletedProcess([], 0, stdout=json.dumps(no_audio), stderr="")
+        with mock.patch.object(host, "binary", return_value="ffprobe"), mock.patch.object(host.subprocess, "run", return_value=no_audio_result):
+            with open(request["source"], "rb") as staged_file:
+                host.verify_staged(staged_file, "fixture", {**request, "expectedAudio": None}, request["filename"])
+            with self.assertRaisesRegex(host.InvalidMedia, "faixas esperadas"):
+                with open(request["source"], "rb") as staged_file:
+                    host.verify_staged(staged_file, "fixture", {**request, "expectedAudio": True}, request["filename"])
+
+    def test_native_stream_start_allows_unknown_audio_until_source_probe(self):
+        stream = host.NativeStream()
+        self.addCleanup(stream.cleanup)
+        request = {**self.stream_request(), "kind": "video", "expectedAudio": None}
+        result = stream.dispatch(request)
+        self.assertEqual(result["event"], "stream-ready")
+        self.assertEqual(stream.transfer["metadata"]["expectedAudio"], None)
 
     def test_missing_destination_preserves_staged_file(self):
         folder = self.home / "Removable"

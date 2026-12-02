@@ -12,7 +12,7 @@ function setup(statuses, isStopped = () => false, chunks = [new Uint8Array([1,2,
     addEventListener(_type, fn) { listener = fn; },
     postMessage(request) {
       listener({source:window,data:{channel:'media-collector-mse-response',id:request.id,
-        duration:2,tracks:[{mime:'video/mp4',chunks}]}});
+        duration:2,tracks:[{mime:'video/mp4',chunks}],expectedAudio:true}});
     }
   };
   const chrome = {runtime:{async sendMessage(message) {

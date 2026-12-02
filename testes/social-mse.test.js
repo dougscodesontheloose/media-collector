@@ -68,7 +68,7 @@ for (const siteCase of cases) {
         const h = harness(destination);
         const sender = {url: `https://www.${siteCase.site}/feed/`, tab: {id: 7}, frameId: 0, documentId: 'doc-1'};
         const reply = await h.request('mse-prepare', {
-          item: {kind: 'video', format: 'mse', site: siteCase.site, postUrl: siteCase.url, post: '12345', mediaPosition: 2, width: 1280, height: 720},
+          item: {kind: 'video', format: 'mse', site: siteCase.site, postUrl: siteCase.url, post: '12345', mediaPosition: 2, width: 1280, height: 720, expectedAudio: true},
           duration: 12, tracks: ['video/mp4'], outputFormat: 'mp4'
         }, sender);
 
@@ -93,7 +93,7 @@ test('Facebook e LinkedIn: Baixar tudo ignora MSE já salvo com identidade legad
       const historyKey = h.context.MediaNativeStream.transferKey(captureId, 'history');
       h.db.history = {[historyKey]: 123};
       const reply = await h.request('mse-prepare', {
-        item: {kind: 'video', format: 'mse', site: siteCase.site, postUrl: siteCase.url, mediaPosition: 2, width: 1280, height: 720, skip: true},
+        item: {kind: 'video', format: 'mse', site: siteCase.site, postUrl: siteCase.url, mediaPosition: 2, width: 1280, height: 720, expectedAudio: true, skip: true},
         duration: 12, tracks: ['video/mp4'], outputFormat: 'mp4'
       }, {url: `https://www.${siteCase.site}/feed/`, tab: {id: 8}, frameId: 0, documentId: 'doc-2'});
 
@@ -103,4 +103,16 @@ test('Facebook e LinkedIn: Baixar tudo ignora MSE já salvo com identidade legad
       assert.equal(status.job, null);
     });
   }
+});
+
+test('MSE continua bloqueado quando a expectativa de áudio não está confirmada',async()=>{
+ const h=harness({mode:'folder',token:'custom-token',folder:'/Users/test/Media/Escolhidos'});
+ const sender={url:'https://www.facebook.com/feed/',tab:{id:19},frameId:0,documentId:'mse-doc'};
+ const reply=await h.request('mse-prepare',{
+  item:{kind:'video',format:'mse',site:'facebook.com',postUrl:'https://www.facebook.com/stories/alice/12345/',post:'12345',width:1280,height:720},
+  duration:12,tracks:['video/mp4'],outputFormat:'mp4'
+ },sender);
+ assert.match(reply.error,/confirmar a presença ou ausência de áudio/);
+ assert.equal(h.processorCalls.length,0);
+ assert.equal((await h.request('status')).job,null);
 });

@@ -1,6 +1,6 @@
 {
   "name": "media-collector",
-  "version": "5.5.0",
+  "version": "6.0.0",
   "private": true,
   "scripts": {
     "build:streams": "esbuild fonte/streams-entry.js --bundle --format=iife --global-name=StreamTools --minify --legal-comments=eof --outfile=streams.js"

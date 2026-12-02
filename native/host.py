@@ -386,11 +386,49 @@ def checkpoint(job):
 
 def probe(ffprobe, file):
     result = subprocess.run(
-        [ffprobe, "-v", "error", "-show_entries", "format=duration:stream=codec_type,codec_name,width,height",
+        [ffprobe, "-v", "error", "-show_entries", "format=duration,format_name:stream=codec_type,codec_name,width,height,pix_fmt",
          "-of", "json", str(file)], capture_output=True, text=True, timeout=90, check=True,
     )
     info = json.loads(result.stdout)
     return info
+
+
+def compatible_video_output(info, input_format="direct", input_extension=""):
+    """Pick a VLC-friendly container and whether source streams can be copied."""
+    input_extension = str(input_extension or "").lower()
+    if input_extension and not input_extension.startswith("."):
+        input_extension = "." + input_extension
+    streams = info.get("streams", [])
+    video = next((stream for stream in streams if stream.get("codec_type") == "video"), {})
+    audio = next((stream for stream in streams if stream.get("codec_type") == "audio"), {})
+    video_codec, audio_codec = video.get("codec_name"), audio.get("codec_name")
+    format_names = set(str(info.get("format", {}).get("format_name", "")).split(","))
+    mkv_audio = {"aac", "mp3", "alac", "ac3", "eac3", "dts", "dca", "truehd", "flac", "opus", "vorbis",
+                 "pcm_s16le", "pcm_s24le", "pcm_s32le"}
+    if input_format in ("hls", "dash", "mse"):
+        container = "mp4"
+    elif input_extension == ".mkv" and video_codec in {
+        "h264", "hevc", "mpeg4", "av1", "vp8", "vp9", "mpeg2video"
+    } and (audio_codec is None or audio_codec in mkv_audio):
+        container = "mkv"
+    elif input_extension.lower() == ".webm" and video_codec in {"vp8", "vp9", "av1"} and audio_codec in (None, "opus", "vorbis"):
+        container = "webm"
+    elif input_extension.lower() in (".mp4", ".m4v", ".mov") and video_codec in {"h264", "hevc", "mpeg4", "av1"} and audio_codec in (None, "aac", "mp3", "alac", "ac3", "eac3"):
+        container = "mp4"
+    elif "matroska" in format_names and video_codec in {
+        "h264", "hevc", "mpeg4", "av1", "vp8", "vp9", "mpeg2video"
+    } and (audio_codec is None or audio_codec in mkv_audio):
+        container = "mkv"
+    elif "webm" in format_names and video_codec in {"vp8", "vp9", "av1"} and audio_codec in (None, "opus", "vorbis"):
+        container = "webm"
+    else:
+        container = "mp4"
+    safe = {
+        "mp4": video_codec in {"h264", "hevc", "mpeg4", "av1"} and audio_codec in (None, "aac", "mp3", "alac", "ac3", "eac3"),
+        "webm": video_codec in {"vp8", "vp9", "av1"} and audio_codec in (None, "opus", "vorbis"),
+        "mkv": video_codec in {"h264", "hevc", "mpeg4", "av1", "vp8", "vp9", "mpeg2video"} and (audio_codec is None or audio_codec in mkv_audio),
+    }[container]
+    return container, safe
 
 
 def ffmpeg_run(job, ffmpeg, args, duration, phase):
@@ -719,10 +757,13 @@ def verify_staged(file, source, payload, filename):
             raise InvalidMedia("O conteúdo recebido não corresponde ao formato da imagem.")
     ffprobe = binary("ffprobe")
     kind = payload.get("kind")
-    if kind in ("audio", "video") and not ffprobe and (payload.get("expectedAudio") is True or payload.get("expectedDuration")):
-        raise InvalidMedia("Instale ffprobe para verificar a duração e as faixas deste arquivo.")
-    if not ffprobe or kind not in ("audio", "video"):
+    expected_audio = payload.get("expectedAudio")
+    if kind == "video" and expected_audio is not None and type(expected_audio) is not bool:
+        raise InvalidMedia("A indicação de áudio é inválida para este vídeo.")
+    if kind not in ("audio", "video"):
         return
+    if not ffprobe:
+        raise InvalidMedia("Instale ffprobe para verificar a duração e as faixas deste arquivo.")
     result = subprocess.run(
         [ffprobe, "-v", "error", "-count_packets", "-show_entries",
          "format=duration:stream=codec_type,nb_read_packets", "-of", "json", str(source)],
@@ -733,7 +774,9 @@ def verify_staged(file, source, payload, filename):
     info = json.loads(result.stdout)
     streams = [s for s in info.get("streams", []) if str(s.get("nb_read_packets", "")).isdecimal() and int(s["nb_read_packets"]) > 0]
     types = {s.get("codec_type") for s in streams}
-    if kind not in types or (payload.get("expectedAudio") is True and "audio" not in types):
+    if (kind not in types or
+            kind == "video" and expected_audio is True and "audio" not in types or
+            kind == "video" and expected_audio is False and "audio" in types):
         raise InvalidMedia("O arquivo recebido não contém as faixas esperadas.")
     expected = payload.get("expectedDuration")
     if type(expected) in (int, float) and math.isfinite(expected) and expected > 0:
@@ -1083,18 +1126,18 @@ def run_job(job, payload):
         if any(not isinstance(part, dict) for track in tracks for part in track):
             raise ValueError("Segmento de mídia inválido.")
         output = payload.get("output")
-        if output not in ("mp4", "webm", "mp3", "m4a", "original"):
+        if output not in ("compatible", "mp4", "webm", "mp3", "m4a", "original"):
             raise ValueError("Formato de saída inválido.")
         filename = payload.get("filename", "")
-        if not isinstance(filename, str) or not re.fullmatch(r"[A-Za-z0-9_. ()-]{1,100}\.(?:mp4|webm|mp3|m4a|aac|opus|ogg|wav|flac)", filename, re.I):
+        if not isinstance(filename, str) or not re.fullmatch(r"[A-Za-z0-9_. ()-]{1,100}\.(?:mp4|mkv|webm|mp3|m4a|aac|opus|ogg|wav|flac)", filename, re.I):
             raise ValueError("Nome de arquivo inválido.")
-        if output != "original" and pathlib.Path(filename).suffix.lower() != "." + output:
+        if output not in ("original", "compatible") and pathlib.Path(filename).suffix.lower() != "." + output:
             raise ValueError("Extensão e formato de saída não correspondem.")
         expected = payload.get("expectedDuration")
         if expected is not None and (isinstance(expected, bool) or not isinstance(expected, (int, float)) or not math.isfinite(expected) or expected <= 0):
             raise ValueError("Duração esperada inválida.")
         expect_audio = payload.get("expectAudio")
-        if expect_audio not in (True, False, None):
+        if type(expect_audio) not in (bool, type(None)):
             raise ValueError("Indicação de áudio inválida.")
         folder = destination_folder(payload.get("destination"), payload.get("category", "Web geral"))
         folder.mkdir(parents=True, exist_ok=True)
@@ -1115,6 +1158,7 @@ def run_job(job, payload):
                         send({"id": job["id"], "event": "progress", "phase": "Baixando segmentos", "completed": done, "total": parts_total, "unit": "segments", "bytes": totals["bytes"]})
                 inputs.append(input_file)
             source_probe = probe(ffprobe, inputs[0])
+            reports = [source_probe] + [probe(ffprobe, input_file) for input_file in inputs[1:]]
             if expected is None:
                 try:
                     source_duration = float(source_probe.get("format", {}).get("duration", "nan"))
@@ -1122,11 +1166,13 @@ def run_job(job, payload):
                         expected = source_duration
                 except (ValueError, TypeError):
                     pass
-            source_video = any(x.get("codec_type") == "video" for x in source_probe.get("streams", []))
-            source_audio = any(x.get("codec_type") == "audio" for x in source_probe.get("streams", []))
-            if len(inputs) == 2:
-                source_audio |= any(x.get("codec_type") == "audio" for x in probe(ffprobe, inputs[1]).get("streams", []))
-            if output in ("mp3", "m4a") or (output == "original" and pathlib.Path(filename).suffix.lower() not in (".mp4", ".webm")):
+            source_streams = [stream for report in reports for stream in report.get("streams", [])]
+            source_video = any(x.get("codec_type") == "video" for x in source_streams)
+            source_audio = any(x.get("codec_type") == "audio" for x in source_streams)
+            if isinstance(expect_audio, bool) and source_audio != expect_audio:
+                raise ValueError("A presença de áudio na fonte mudou. Atualize e verifique novamente antes de baixar.")
+            combined_probe = {"format": source_probe.get("format", {}), "streams": source_streams}
+            if output in ("mp3", "m4a"):
                 if not source_audio:
                     raise ValueError("Não foi encontrada uma faixa de áudio.")
                 if len(inputs) > 1:
@@ -1138,13 +1184,25 @@ def run_job(job, payload):
             else:
                 if not source_video:
                     raise ValueError("Não foi encontrada uma faixa de vídeo.")
+                copy_compatible = False
+                if output == "compatible":
+                    output, copy_compatible = compatible_video_output(
+                        combined_probe, payload.get("inputFormat", "direct"),payload.get("inputExtension", ""),
+                    )
+                    filename = str(pathlib.Path(filename).with_suffix("." + output))
                 args = ["-i", str(inputs[0])]
                 if len(inputs) > 1:
                     args += ["-i", str(inputs[1]), "-map", "0:v:0", "-map", "1:a:0"]
                 if output == "mp4":
-                    args += ["-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", "-movflags", "+faststart"]
+                    if copy_compatible:
+                        args += ["-c", "copy"]
+                    else:
+                        args += ["-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac"]
+                    args += ["-movflags", "+faststart"]
                 elif output == "webm":
-                    args += ["-c:v", "libvpx-vp9", "-c:a", "libopus"]
+                    args += ["-c", "copy"] if copy_compatible else ["-c:v", "libvpx-vp9", "-c:a", "libopus"]
+                elif output == "mkv" or output == "original" and pathlib.Path(filename).suffix.lower() in (".mkv", ".mp4", ".webm"):
+                    args += ["-c", "copy"]
                 else:
                     args += ["-c", "copy"]
             result = tmp / ("resultado" + pathlib.Path(filename).suffix.lower())
@@ -1158,7 +1216,7 @@ def run_job(job, payload):
                 raise ValueError("A duração do arquivo não corresponde à origem.")
             if source_video and output in ("mp4", "webm") and "video" not in kinds:
                 raise ValueError("O arquivo final não contém vídeo.")
-            if (source_audio or expect_audio is True) and "audio" not in kinds:
+            if (source_audio or expect_audio is True) and "audio" not in kinds or expect_audio is False and "audio" in kinds:
                 raise ValueError("O arquivo final não contém a faixa de áudio esperada.")
             ffmpeg_run(job, ffmpeg, ["-xerror", "-i", str(result), "-f", "null", "-"], duration, "Verificando")
             checkpoint(job)
@@ -1278,7 +1336,8 @@ def run_page_job(job, payload):
                     continue
                 formats.append({"id": fid, "width": width, "height": height,
                                 "ext": str(item.get("ext") or "")[:12],
-                                "audio": item.get("acodec") not in (None, "none"), "audioOnly": audio_only})
+                                "audio": item.get("acodec") not in (None, "none"),
+                                "audioKnown": item.get("acodec") is not None, "audioOnly": audio_only})
             formats = sorted(formats, key=lambda x: x["width"] * x["height"], reverse=True)[:100]
             if not formats:
                 if audio_only:
@@ -1299,8 +1358,9 @@ def run_page_job(job, payload):
         if not selected:
             raise ValueError("Formato não encontrado na análise desta página.")
         output_format = payload.get("output")
-        if output_format not in ("mp4", "webm", "mp3", "m4a"):
-            raise ValueError("Escolha MP4, WebM, MP3 ou M4A.")
+        requested_output = output_format
+        if output_format not in ("compatible", "mp4", "webm", "mp3", "m4a"):
+            raise ValueError("Escolha um formato compatível com VLC, MP4, WebM, MP3 ou M4A.")
         if analysis["audioOnly"] and output_format not in ("mp3", "m4a"):
             raise ValueError("Analise a página novamente com um formato de vídeo selecionado.")
         if not analysis["audioOnly"] and not eligible_video_size(selected.get("width"), selected.get("height"), minimum):
@@ -1313,6 +1373,12 @@ def run_page_job(job, payload):
             format_id = selected["id"]
             if not selected["audio"] and analysis["audio"]:
                 format_id += "+bestaudio"
+            if selected["audio"] is True or analysis["audio"] is True:
+                expected_audio = True
+            elif selected.get("audioKnown") is True:
+                expected_audio = False
+            else:
+                expected_audio = None
             with tempfile.TemporaryFile(mode="w+b") as output:
                 yt_process(job, args + ["--format", format_id, "--no-part", "--max-filesize", str(MAX_BYTES),
                     "--output", str(temp / "origem.%(ext)s"), "--", url], output)
@@ -1322,8 +1388,10 @@ def run_page_job(job, payload):
             source = probe(ffprobe, files[0])
             source_streams = source.get("streams", [])
             source_types = [v.get("codec_type") for v in source_streams]
-            if (not analysis["audioOnly"] and "video" not in source_types) or ((selected["audio"] or analysis["audio"]) and "audio" not in source_types):
+            if (not analysis["audioOnly"] and "video" not in source_types) or (expected_audio is True and "audio" not in source_types):
                 raise ValueError("O arquivo recebido não contém as faixas esperadas.")
+            if not analysis["audioOnly"] and expected_audio is False and "audio" in source_types:
+                raise ValueError("A fonte contém áudio não previsto. Analise a página novamente antes de baixar.")
             if not analysis["audioOnly"] and not any(
                 stream.get("codec_type") == "video" and eligible_video_size(stream.get("width"), stream.get("height"), minimum)
                 for stream in source_streams
@@ -1331,24 +1399,33 @@ def run_page_job(job, payload):
                 raise ValueError(f"O vídeo recebido não ultrapassa {minimum} × {minimum} px.")
             expected = analysis.get("duration")
             expected = expected if isinstance(expected, (int, float)) and not isinstance(expected, bool) and math.isfinite(expected) and expected > 0 else None
+            copy_compatible = False
+            if output_format == "compatible" and not analysis["audioOnly"]:
+                output_format, copy_compatible = compatible_video_output(source, "direct", files[0].suffix)
             result = temp / ("resultado." + output_format)
             if output_format in ("mp3", "m4a"):
                 if "audio" not in source_types:
                     raise ValueError("Não foi encontrada uma faixa de áudio.")
                 convert = ["-i", str(files[0]), "-vn", "-c:a", "libmp3lame" if output_format == "mp3" else "aac"]
             else:
-                convert = ["-i", str(files[0]), "-c:v", "libx264" if output_format == "mp4" else "libvpx-vp9", "-c:a", "aac" if output_format == "mp4" else "libopus"]
+                if copy_compatible:
+                    convert = ["-i", str(files[0]), "-c", "copy"]
+                else:
+                    convert = ["-i", str(files[0]), "-c:v", "libx264" if output_format == "mp4" else "libvpx-vp9", "-c:a", "aac" if output_format == "mp4" else "libopus"]
             ffmpeg_run(job, ffmpeg, convert + ["-y", str(result)], expected, "Convertendo")
             final = probe(ffprobe, result)
             kinds = [v.get("codec_type") for v in final.get("streams", [])]
             duration = float(final.get("format", {}).get("duration", "nan"))
             if not math.isfinite(duration) or duration <= 0 or (expected and abs(duration-expected) > max(.75, expected*.05)):
                 raise ValueError("A duração do arquivo não corresponde à origem.")
-            if output_format in ("mp4", "webm") and "video" not in kinds or "audio" in source_types and "audio" not in kinds:
+            if output_format in ("mp4", "webm", "mkv") and "video" not in kinds or ("audio" in source_types or expected_audio is True) and "audio" not in kinds or expected_audio is False and "audio" in kinds:
                 raise ValueError("O arquivo final não contém as faixas esperadas.")
             ffmpeg_run(job, ffmpeg, ["-xerror", "-i", str(result), "-f", "null", "-"], duration, "Verificando")
             checkpoint(job)
-            filename = validate_filename(payload.get("filename") or "pagina-" + ("audio" if output_format in ("mp3", "m4a") else "video") + "-" + job["id"][:32] + "." + output_format)
+            filename = payload.get("filename") or "pagina-" + ("audio" if output_format in ("mp3", "m4a") else "video") + "-" + job["id"][:32] + "." + output_format
+            if requested_output == "compatible":
+                filename = str(pathlib.Path(filename).with_suffix("." + output_format))
+            filename = validate_filename(filename)
             if pathlib.Path(filename).suffix.lower() != "." + output_format:
                 raise ValueError("Extensão e formato de saída não correspondem.")
             target = unique_publish(result, folder, filename)
