@@ -308,3 +308,21 @@ test('rejeita a captura se o post muda ou se o player usa mediaKeys', async () =
   const replacedResult = await replaced.request();
   assert.match(replacedResult.error, /player mudou/);
 });
+
+test('captura sem áudio declarado é válida e informa ausência de faixa', async () => {
+  const page = setup();
+  const buffer = page.mediaSource.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+  await append(page, buffer, initSegment());
+  await append(page, buffer, mediaSegment());
+  const result = await page.request();
+  assert.equal(result.expectedAudio,false);
+  assert.equal(result.tracks.length,1);
+});
+test('captura sem informação de áudio nem codecs continua indisponível', async () => {
+  const page = setup();
+  const buffer = page.mediaSource.addSourceBuffer('video/mp4');
+  await append(page, buffer, initSegment());
+  await append(page, buffer, mediaSegment());
+  const result = await page.request();
+  assert.match(result.error,/presença ou ausência de áudio/);
+});

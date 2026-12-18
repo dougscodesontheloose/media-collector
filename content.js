@@ -3,6 +3,7 @@
   const C = globalThis.MediaCore, adapter = globalThis.MediaAdapters.select(location.hostname);
   const items = new Map();
   const captureTargets = new Map();
+  const instagramInventoryPrevious = new Map();
   const documentToken=crypto.randomUUID?.()||String(Math.random());
   const state = {phase:'idle', rounds:0, limit:200, unchanged:0, stopReason:'', updated:Date.now()};
   let timer = null, scanTimer = null, running = false, stopped = false, paused = false, profileMode = false;
@@ -68,6 +69,13 @@
       (!source.media||matchMedia(source.media).matches)&&C.responsiveCandidates(source.getAttribute('srcset'),document.baseURI).includes(current));
     const attributes=source?[source.getAttribute('srcset')]:[image.getAttribute('srcset'),image.getAttribute('data-srcset')];
     const urls=attributes.flatMap(src=>C.responsiveCandidates(src,document.baseURI));
+    // A loaded preview can coexist with a larger lazy source. Verify on demand in the panel.
+    for(const attr of ['data-original','data-src','data-lazy-src']){
+      const candidate=C.absolute(image.getAttribute(attr),document.baseURI);
+      if(!candidate)continue;
+      const parsed=new URL(candidate);
+      if(!parsed.username&&!parsed.password&&candidate!==location.href)urls.push(candidate);
+    }
     const link=image.closest('a[href]');
     if(link&&(link.hasAttribute('download')||/\.(?:jpe?g|png|webp|avif|gif|svg|bmp|ico)(?:[?#]|$)/i.test(link.href))){
       const original=C.absolute(link.href);
@@ -204,8 +212,14 @@
   }
   function add(kind, source, width, height, raw, element) {
     const page = pageName(element);
+    const instagramUrl=source?C.key(adapter.transform(source)):'';
+    if(adapter.id==='instagram'&&instagramUrl&&[...items.values()].some(item=>item.site==='instagram.com'&&item.kind===kind&&item.url===instagramUrl))return;
     if (!source) {
       if (!raw || !/^(blob:|data:|mediastream:)/i.test(raw)) return;
+      if(adapter.id==='instagram'&&kind==='video'&&element?.localName==='video'){
+        const info=globalThis.ColetorFeed?.captureInfo(element);
+        if(info?.postUrl&&[...items.values()].some(item=>item.site==='instagram.com'&&item.kind==='video'&&item.mseCapture&&item.postUrl===info.postUrl&&item.playerSource===raw))return;
+      }
       const mseInfo=socialPage&&kind==='video'&&element?.localName==='video'&&/^blob:/i.test(raw)?socialCaptureInfo(element):null;
       const mseCapture=!!mseInfo?.postUrl;
       const id = `unavailable:${kind}:${mseInfo?.postUrl?mseInfo.postUrl+':':''}${raw.slice(0,200)}`;
@@ -230,7 +244,7 @@
     for(const video of document.querySelectorAll('video')){
       if(video.mediaKeys)continue;
       const raw=video.currentSrc||video.getAttribute('src')||video.querySelector('source[src]')?.getAttribute('src');
-      add('video',C.absolute(raw,document.baseURI),video.videoWidth,video.videoHeight,raw,video);
+      add('video',C.absolute(raw,document.baseURI),video.videoWidth||video.clientWidth,video.videoHeight||video.clientHeight,raw,video);
     }
     for(const source of document.querySelectorAll('video source[src]')){
       if(!source.closest('video')?.mediaKeys)add('video',C.absolute(source.getAttribute('src'),document.baseURI),0,0,source.getAttribute('src'),source);
@@ -345,6 +359,35 @@
    try{const result=await ColetorFeed.collect(patch=>Object.assign(state,patch),()=>stopped,()=>paused,options.outputFormat);for(const item of result.items)items.set(item.id,item);state.pending=result.pending;state.phase=stopped?'cancelled':'finished';state.stopReason=stopped?'Coleta interrompida; resultado parcial.':'Feed carregado examinado; itens indisponíveis constam nas pendências.';if(result.savedVideos)state.autoStatus=result.savedVideos+' vídeo(s) salvo(s).';if(!stopped&&result.items.length){let r=await chrome.runtime.sendMessage({target:'worker',action:'enqueue',items:result.items,skip:options.skip,outputFormat:options.outputFormat});state.autoStatus=[state.autoStatus,r?.error||'Mídias adicionadas à fila.'].filter(Boolean).join(' ');}}
    catch(e){state.phase='finished';state.stopReason=e.message||'Falha ao examinar o feed.';}finally{running=false;}
   }
+  async function feedScan(){
+   if(running)throw Error('Já existe uma coleta em andamento.');
+   if(!globalThis.ColetorFeed?.inventoryLoaded)throw Error('O inventário do Instagram ainda não está pronto. Atualize a aba e tente novamente.');
+   running=true;stopped=false;paused=false;clearTimeout(scanTimer);
+   Object.assign(state,{phase:'running',mode:'feed',posts:0,discovered:0,pending:[],stopReason:'',autoStatus:''});
+   try{
+    const route=location.href,result=await ColetorFeed.inventoryLoaded();
+    if(location.href!==route)result.pending.push({id:'instagram',reason:'A página mudou durante a descoberta.'});
+    for(const [id,previous] of instagramInventoryPrevious){if(previous)items.set(id,previous);else items.delete(id);}
+    instagramInventoryPrevious.clear();
+    for(const item of result.items){
+     const genericId=item.url?C.key(adapter.transform(item.url)):'';
+     if(genericId)for(const [id,existing] of items){
+      if(id===genericId&&id!==item.id&&!instagramInventoryPrevious.has(id)&&existing.kind===item.kind&&existing.url===item.url){instagramInventoryPrevious.set(id,existing);items.delete(id);}
+     }
+     if(item.mseCapture&&item.playerSource)for(const [id,existing] of items){
+      if(id===`unavailable:video:${item.playerSource.slice(0,200)}`&&!instagramInventoryPrevious.has(id)&&existing.kind==='video'&&!existing.available){
+       instagramInventoryPrevious.set(id,existing);items.delete(id);
+      }
+     }
+     if(!instagramInventoryPrevious.has(item.id))instagramInventoryPrevious.set(item.id,items.get(item.id)||null);
+     items.set(item.id,item);
+    }
+    Object.assign(state,{phase:'finished',posts:new Set(result.items.map(item=>item.post).filter(Boolean)).size,
+     discovered:result.items.length,mediaCount:result.items.length,pending:result.pending,autoStatus:'',
+     stopReason:'Inventário atualizado. Nenhuma mídia foi enfileirada ou baixada.'});
+   }catch(error){state.phase='finished';state.stopReason=error.message||'Falha ao descobrir as mídias já expostas.';}
+   finally{running=false;state.updated=Date.now();}
+  }
   async function captureSocialCandidates(message){
     if(!socialPage||!globalThis.MediaCapture)throw Error('A captura de vídeos temporários está indisponível nesta página.');
     if(running)throw Error('Aguarde a descoberta atual antes de baixar os vídeos temporários.');
@@ -363,7 +406,7 @@
       if(!valid()){result.failed.push({id,error:'A publicação ou o vídeo mudou desde a descoberta.'});continue;}
       const info={kind:'video',format:'mse',...target.info,skip:message.skip===true};
       try{
-        const outcome=await MediaCapture.download(video,info,message.outputFormat||'mp4',true,()=>stopped,
+        const outcome=await MediaCapture.download(video,info,message.outputFormat||'original',true,()=>stopped,
           ()=>{state.autoStatus='Aguardando os próximos trechos do vídeo…';state.updated=Date.now();},
           ()=>{state.autoStatus='Processando vídeo temporário…';state.updated=Date.now();},
           ()=>{if(!valid())throw Error(MediaInline.retry);});
@@ -396,10 +439,18 @@
       captureSocialCandidates(message).then(reply,error=>reply({error:error?.message||'Falha ao capturar vídeos temporários.'}));return true;
     }
     if (message.action === 'feed-start') { if(running) reply({error:'Já existe uma coleta em andamento.'}); else if(!globalThis.ColetorFeed) reply({error:'Abra o feed do Instagram.'}); else { feedCollect(message);reply({ok:true}); } }
+    if (message.action === 'feed-scan') { if(running) reply({error:'Já existe uma coleta em andamento.'}); else if(!globalThis.ColetorFeed?.inventoryLoaded) reply({error:'Abra ou atualize a página do Instagram e tente novamente.'}); else { feedScan().then(()=>reply({ok:true}),error=>reply({error:error?.message||'Falha na descoberta.'}));return true; } }
+    if (message.action === 'instagram-capture') {
+      if(sender.id!==chrome.runtime.id||!sender.url?.startsWith(chrome.runtime.getURL(''))){reply({error:'Abra o painel para capturar os vídeos selecionados.'});return;}
+      if(!globalThis.ColetorFeed?.captureSelected){reply({error:'A captura MSE do Instagram está indisponível nesta página.'});return;}
+      if(running){reply({error:'Aguarde a descoberta terminar antes de baixar.'});return;}
+      const ids=[...new Set((Array.isArray(message.ids)?message.ids:[]).filter(id=>typeof id==='string'))].slice(0,100);
+      ColetorFeed.captureSelected(ids,message.outputFormat||'original',message.skip===true,message.grant).then(reply,error=>reply({error:error?.message||'Não foi possível capturar os vídeos selecionados.'}));return true;
+    }
     if (message.action === 'profile-start') { if(running) reply({error:'Já existe uma coleta em andamento.'}); else if(!ProfileCollector.profileUrl()) reply({error:'Abra a grade de um perfil do Instagram antes de iniciar.'}); else { profileCollect(message); reply({ok:true}); } }
     if (message.action === 'pause') { if (running) { paused = !paused; state.phase = paused ? 'paused' : 'running'; } reply({ok:true}); }
     if (message.action === 'stop') { stopped=true; paused=false; reply({ok:true}); }
-    if (message.action === 'clear') { items.clear();captureTargets.clear(); if(!profileMode) scan(); reply({ok:true}); }
+    if (message.action === 'clear') { items.clear();captureTargets.clear();instagramInventoryPrevious.clear(); if(!profileMode) scan(); reply({ok:true}); }
   });
   if(webGeneral){
     let walk;

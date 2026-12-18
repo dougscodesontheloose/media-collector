@@ -7,17 +7,17 @@ const path = require('node:path');
 function setup(statuses, isStopped = () => false, chunks = [new Uint8Array([1,2,3])]) {
   const calls = [];
   let listener;
-  const video = {currentSrc:'blob:current',isConnected:true,videoWidth:1280,videoHeight:720};
+  const video = {currentSrc:'blob:current',isConnected:true};
   const window = {
     addEventListener(_type, fn) { listener = fn; },
     postMessage(request) {
       listener({source:window,data:{channel:'media-collector-mse-response',id:request.id,
-        duration:2,tracks:[{mime:'video/mp4',chunks}],expectedAudio:true}});
+        duration:2,expectedAudio:false,tracks:[{mime:'video/mp4; codecs="avc1.42E01E"',chunks}]}});
     }
   };
   const chrome = {runtime:{async sendMessage(message) {
     calls.push(message.action);
-    if (message.action === 'mse-prepare') return {token:'token'};
+    if (message.action === 'mse-prepare') {assert.equal(message.item.expectedAudio,false);return {token:'token'};}
     if (message.action === 'status') return {job:statuses.shift()};
     return {ok:true};
   }}};

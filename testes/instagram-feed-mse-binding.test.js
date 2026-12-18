@@ -18,7 +18,7 @@ function setup({videoSlides,preloadedElements,autoComplete=false,hasSlideIndicat
  let linkHref='https://www.instagram.com/p/POST_1/';
  let collecting=false;
  videoSlides||=[[videoFixture('blob:instagram-video')]];
- let slideIndex=0,slideAdvances=0,activeVideos=videoSlides[0];
+ let slideIndex=0,slideAdvances=0,scrollIntoViews=0,activeVideos=videoSlides[0];
  const allVideos=videoSlides.flat();
  const advanceSlide=()=>{slideIndex++;slideAdvances++;activeVideos=videoSlides[slideIndex]||[];};
  const indicators=videoSlides.map((_,index)=>({
@@ -50,7 +50,7 @@ function setup({videoSlides,preloadedElements,autoComplete=false,hasSlideIndicat
  const next={getAttribute:name=>name==='aria-label'?'Next':null,getBoundingClientRect:()=>rect,
   click:()=>{if(!nextClickNoop)advanceSlide();}};
  const link={get href(){return linkHref;},get origin(){return new URL(linkHref).origin;},get pathname(){return new URL(linkHref).pathname;}};
- const scope={isConnected:true,scrollIntoView(){},contains:element=>allVideos.includes(element)||(preloadedElements||[]).includes(element),
+ const scope={isConnected:true,scrollIntoView(){scrollIntoViews++;},contains:element=>allVideos.includes(element)||(preloadedElements||[]).includes(element),
   querySelectorAll(selector){
    if(selector==='a[href]')return [link];
    if(selector==='img,video')return preloadedElements||activeVideos;
@@ -108,6 +108,7 @@ function setup({videoSlides,preloadedElements,autoComplete=false,hasSlideIndicat
   get video(){return activeVideos[0];},
   captureCalls,enqueueCalls,
   get slideAdvances(){return slideAdvances;},
+  get scrollIntoViews(){return scrollIntoViews;},
   get linkHref(){return linkHref;},
   set linkHref(value){linkHref=value;},
   setRoute(value,newPath){href=value;pathname=newPath;},
@@ -147,48 +148,19 @@ test('vídeo direto confirmado não impede a captura MSE de outro blob no mesmo 
  assert.equal(result.pending.length,0);
 });
 
-test('deduplica blob no mesmo slide, mas captura URL reutilizada no próximo slide',async()=>{
- const s=setup({videoSlides:[
-  [videoFixture('blob:instagram-carousel-player'),videoFixture('blob:instagram-carousel-player')],
-  [videoFixture('blob:instagram-carousel-player')]
- ],autoComplete:true});
- const result=await s.context.ColetorFeed.collect(()=>{},()=>false,()=>false,'mp4');
- assert.equal(result.savedVideos,2);
- assert.deepEqual(s.captureCalls.map(call=>call.video.currentSrc),['blob:instagram-carousel-player','blob:instagram-carousel-player']);
- assert.deepEqual(s.captureCalls.map(call=>call.info.mediaPosition),[1,2]);
- assert.ok(s.captureCalls.every(call=>call.info.post==='POST_1'));
- assert.equal(result.pending.length,0);
-});
-
-test('reconhece avanço pelo indicador quando o mesmo player e a mesma URL blob são reutilizados',async()=>{
- const reused=videoFixture('blob:instagram-reused-player');
- const s=setup({videoSlides:[[reused],[reused]],autoComplete:true});
- const result=await s.context.ColetorFeed.collect(()=>{},()=>false,()=>false,'mp4');
- assert.equal(result.savedVideos,2);
- assert.equal(s.captureCalls.length,2);
- assert.equal(s.captureCalls[0].video,s.captureCalls[1].video);
- assert.deepEqual(s.captureCalls.map(call=>call.info.mediaPosition),[1,2]);
- assert.equal(result.pending.length,0);
-});
-
-test('reconhece avanço por pontos circulares ativos sem rótulos de slide',async()=>{
- const reused=videoFixture('blob:instagram-reused-player');
- const s=setup({videoSlides:[[reused],[reused]],autoComplete:true,hasSlideIndicator:false,hasDotIndicators:true});
- const result=await s.context.ColetorFeed.collect(()=>{},()=>false,()=>false,'mp4');
- assert.equal(result.savedVideos,2);
- assert.deepEqual(s.captureCalls.map(call=>call.info.mediaPosition),[1,2]);
- assert.equal(result.pending.length,0);
-});
-
-test('ponto circular inativo não confirma avanço sem mudança do indicador',async()=>{
- const reused=videoFixture('blob:instagram-reused-player');
- const s=setup({videoSlides:[[reused],[reused]],autoComplete:true,hasSlideIndicator:false,hasDotIndicators:true,nextClickNoop:true});
- const result=await s.context.ColetorFeed.collect(()=>{},()=>false,()=>false,'mp4');
- assert.equal(result.savedVideos,1);
- assert.equal(s.captureCalls.length,1);
- assert.equal(result.pending.length,1);
- assert.match(result.pending[0].reason,/não foi possível confirmar o próximo item/i);
-});
+for(const options of [{hasSlideIndicator:true},{hasSlideIndicator:false,hasDotIndicators:true}]){
+ test('deduplica blob e informa parcial sem avançar o player reutilizado '+JSON.stringify(options),async()=>{
+  const reused=videoFixture('blob:instagram-reused-player');
+  const s=setup({videoSlides:[[reused,reused],[reused]],autoComplete:true,...options});
+  s.context.MediaInline.preferredOutput=async()=>'original';
+  const result=await s.context.ColetorFeed.collect(()=>{},()=>false,()=>false);
+  assert.equal(result.savedVideos,1);
+  assert.equal(s.captureCalls.length,1);
+  assert.equal(s.captureCalls[0].format,'original');
+  assert.equal(s.slideAdvances,0);
+  assert.match(result.pending[0].reason,/carrossel parcial/i);
+ });
+}
 
 test('aborta MSE se o indicador mudar durante captura do player reutilizado',async()=>{
  const reused=videoFixture('blob:instagram-reused-player');
@@ -211,7 +183,7 @@ test('ignora remount idêntico e estado ARIA próximo sem indicador circular',as
  const result=await s.context.ColetorFeed.collect(()=>{},()=>false,()=>false,'mp4');
  assert.equal(result.savedVideos,1);
  assert.equal(result.pending.length,1);
- assert.match(result.pending[0].reason,/não foi possível confirmar o próximo item/i);
+ assert.match(result.pending[0].reason,/carrossel parcial/i);
 });
 
 for(const [name,mutate] of [
@@ -236,3 +208,107 @@ for(const [name,mutate] of [
   assert.match(result.pending[0].reason,/mídia exibida mudou/i);
  });
 }
+
+test('descoberta inclui mídia atual e foto de outro slide já montada sem avançar nem baixar',async()=>{
+ const photo=imageFixture('https://cdn.test/mounted-carousel-photo.jpg',{left:1300,top:100,right:1700,bottom:500,width:400,height:400});
+ const video=videoFixture('https://cdn.test/current-carousel-video.mp4');
+ const s=setup({videoSlides:[[video],[imageFixture('https://cdn.test/other-slide.jpg')]],preloadedElements:[photo,video],autoComplete:true});
+ const result=await s.context.ColetorFeed.inventoryLoaded();
+ assert.deepEqual(Array.from(result.items,item=>item.kind),['image','video']);
+ assert.equal(result.items[0].url,photo.src);
+ assert.equal(result.items[1].url,video.currentSrc);
+ assert.equal(result.items[1].post,'POST_1');
+ assert.equal(result.items[1].mediaPosition,2);
+ assert.equal(s.slideAdvances,0,'a descoberta não avança o carrossel');
+ assert.equal(s.scrollIntoViews,0,'a descoberta não percorre posts com scroll');
+ assert.equal(s.captureCalls.length,0,'a descoberta não inicia captura MSE');
+ assert.equal(s.enqueueCalls.length,0,'a descoberta não enfileira downloads');
+});
+
+test('captura MSE começa somente após seleção explícita do item inventariado',async()=>{
+ const blob=videoFixture('blob:instagram-selected-mse');
+ const s=setup({videoSlides:[[blob],[videoFixture('blob:other-slide')]],preloadedElements:[blob],autoComplete:true});
+ const discovered=await s.context.ColetorFeed.inventoryLoaded();
+ const candidate=discovered.items.find(item=>item.mseCapture);
+ assert.ok(candidate);
+ assert.equal(s.captureCalls.length,0);
+ const outcome=await s.context.ColetorFeed.captureSelected([candidate.id],'mp4');
+ assert.equal(outcome.saved,1);
+ assert.deepEqual(Array.from(outcome.failed),[]);
+ assert.equal(s.captureCalls.length,1);
+ assert.equal(s.captureCalls[0].video,blob);
+ assert.equal(s.captureCalls[0].info.post,'POST_1');
+ assert.equal(s.captureCalls[0].info.mediaPosition,1);
+ assert.equal(s.slideAdvances,0);
+ assert.equal(s.enqueueCalls.length,0);
+});
+
+test('captura selecionada fica pendente se o slide mudar após a descoberta',async()=>{
+ const blob=videoFixture('blob:instagram-stale-slide');
+ const s=setup({videoSlides:[[blob],[videoFixture('blob:other-slide')]],preloadedElements:[blob],autoComplete:true});
+ const discovered=await s.context.ColetorFeed.inventoryLoaded();
+ const candidate=discovered.items.find(item=>item.mseCapture);
+ assert.ok(candidate);
+ assert.equal(s.slideAdvances,0);
+ s.advanceSlide();
+ const outcome=await s.context.ColetorFeed.captureSelected([candidate.id],'mp4');
+ assert.equal(outcome.saved,0);
+ assert.match(outcome.failed[0].error,/slide ou o player mudou/i);
+ assert.equal(s.captureCalls.length,0,'player stale não é passado à captura');
+ assert.equal(s.enqueueCalls.length,0);
+});
+
+for(const [name,mutate] of [
+ ['rota',s=>s.setRoute('https://www.instagram.com/p/OTHER/','/p/OTHER/')],
+ ['post vinculado',s=>{s.linkHref='https://www.instagram.com/p/POST_2/';}],
+ ['fonte do player',s=>{s.video.currentSrc='blob:replacement-source';}]
+]){
+ test(`captura selecionada permanece pendente se mudar ${name}`,async()=>{
+  const blob=videoFixture('blob:instagram-bound-player');
+  const s=setup({videoSlides:[[blob],[videoFixture('blob:other-slide')]],preloadedElements:[blob],autoComplete:true});
+  const discovered=await s.context.ColetorFeed.inventoryLoaded();
+  const candidate=discovered.items.find(item=>item.mseCapture);
+  assert.ok(candidate);
+  mutate(s);
+  const outcome=await s.context.ColetorFeed.captureSelected([candidate.id],'mp4');
+  assert.equal(outcome.saved,0);
+  assert.match(outcome.failed[0].error,/post, o slide ou o player mudou/i);
+  assert.equal(s.captureCalls.length,0);
+  assert.equal(s.enqueueCalls.length,0);
+ });
+}
+
+for(const graph of [false,true])test('carrossel misto por JSON sem trocar de slide '+graph,async()=>{
+ const photo='https://s.cdninstagram.com/a.jpg',video='https://s.fbcdn.net/a.mp4';
+ const s=setup({videoSlides:[[imageFixture(photo)],[videoFixture(video)]],autoComplete:true});
+ const doc=s.context.document,original=doc.querySelectorAll;
+ const children=[{display_url:photo},{is_video:true,display_url:photo,video_url:video}];
+ const post=graph?{shortcode:'POST_1',edge_sidecar_to_children:{edges:children.map(node=>({node}))}}:
+  {code:'POST_1',carousel_media:[{image_versions2:{candidates:[{url:photo}]}},{media_type:2,video_versions:[{url:video,width:720,height:1280}]}]};
+ doc.querySelectorAll=selector=>selector==='script[type="application/json"]'?[{textContent:JSON.stringify({post})}]:original.call(doc,selector);
+ const feed=s.context.ColetorFeed;
+ const inventory=await feed.inventoryLoaded();
+ assert.deepEqual(Array.from(inventory.items,i=>i.kind),['image','video']);
+ assert.equal(s.enqueueCalls.length,0);
+ const result=await feed.collect(()=>{},()=>false,()=>false,'mp4');
+ assert.deepEqual(Array.from(result.items,i=>i.url),[photo,video]);
+ assert.equal(s.slideAdvances,0);
+ s.linkHref='https://www.instagram.com/p/OTHER/';
+ assert.equal((await feed.inventoryLoaded()).items.some(i=>i.url===video),false);
+});
+
+test('JSON parcial, protegido ou fora do CDN não substitui a mídia montada',async()=>{
+ const photo='https://s.cdninstagram.com/live.jpg',video='https://s.fbcdn.net/v.mp4';
+ const s=setup({videoSlides:[[imageFixture(photo)]]});
+ const doc=s.context.document,original=doc.querySelectorAll;
+ const post={code:'POST_1',carousel_media:[{display_url:'https://s.cdninstagram.com/other.jpg'}]};
+ doc.querySelectorAll=selector=>selector==='script[type="application/json"]'?[{textContent:JSON.stringify(post)}]:original.call(doc,selector);
+ for(const child of [{is_video:true,display_url:photo},{is_video:true,video_url:video,drm_info:{}},
+  {is_video:true,video_url:'https://fbcdn.net.example.org/v.mp4'},{is_video:true,video_url:video+'?bytestart=42'}]){
+  post.carousel_media[1]=child;
+  assert.deepEqual(Array.from((await s.context.ColetorFeed.inventoryLoaded()).items,i=>i.url),[photo]);
+ }
+ post.carousel_media[1]={is_video:true,video_url:video};
+ post.carousel_media_count=3;
+ assert.deepEqual(Array.from((await s.context.ColetorFeed.inventoryLoaded()).items,i=>i.url),[photo]);
+});

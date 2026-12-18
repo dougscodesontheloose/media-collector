@@ -21,12 +21,12 @@ class NativeInstallTests(unittest.TestCase):
     def test_panel_runtime_id_command_registers_that_exact_allowed_origin(self):
         panel = PANEL_SOURCE.read_text(encoding="utf-8")
         match = re.search(
-            r"\$\('destination-install-command'\)\.textContent=`([^`]+)`;", panel
+            r"\$\('destination-command'\)\.textContent=`([^`]+)`;", panel
         )
         self.assertIsNotNone(match, "o painel deve exibir o comando do ID runtime atual")
         extension_id = "c" * 32
         command = match.group(1).replace("${browser}", "chrome").replace(
-            "${extensionId}", extension_id
+            "${chrome.runtime.id}", extension_id
         )
         self.assertIn(f"--extension-id {extension_id}", command)
 
@@ -43,7 +43,7 @@ class NativeInstallTests(unittest.TestCase):
             manifest_path = (
                 pathlib.Path(temp_home)
                 / "Library" / "Application Support" / "Google" / "Chrome"
-                / "NativeMessagingHosts" / "com.media_collector.processor.json"
+                / "NativeMessagingHosts" / "com.media_collector.processor56.json"
             )
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             self.assertEqual(

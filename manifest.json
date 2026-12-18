@@ -1,7 +1,8 @@
 {
   "manifest_version": 3,
+  "incognito": "split",
   "name": "Media Collector",
-  "version": "6.0.0",
+  "version": "6.1.0",
   "description": "Colete fotos e v\u00eddeos na aba aberta, com processamento local.",
   "permissions": [
     "scripting",
@@ -41,6 +42,11 @@
     "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
   },
   "content_scripts": [
+    {
+      "matches": ["https://*.soundgasm.net/u/*/*", "https://*.soundgasm.com/u/*/*"],
+      "js": ["core.js", "inline-source.js", "soundgasm-inline.js"],
+      "run_at": "document_idle"
+    },
     {
       "matches": ["http://*/*", "https://*/*"],
       "js": ["media-indicator.js"],

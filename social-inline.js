@@ -89,7 +89,10 @@
   return /profile|perfil|avatar|foto de perfil/i.test(evidence);
  }
  function audioPresence(video){
-  if(video.audioTracks&&Number.isInteger(video.audioTracks.length))return video.audioTracks.length>0;
+  if(video.audioTracks&&Number.isInteger(video.audioTracks.length)){
+   if(video.audioTracks.length>0)return true;
+   if(video.readyState>=1)return false;
+  }
   if(typeof video.mozHasAudio==='boolean')return video.mozHasAudio;
   if(Number(video.webkitAudioDecodedByteCount)>0)return true;
   return null;
@@ -203,7 +206,7 @@
   const info=postInfo(owner);
   if(!info.identity||!info.postUrl)return null;
   const entry=media(owner).items.find(item=>item.captureElement===element);
-  return entry?{postUrl:info.postUrl,post:info.post,identity:info.identity,slideIdentity:entry.slideIdentity}:null;
+  return entry?.slideIdentity?{postUrl:info.postUrl,post:info.post,identity:info.identity,slideIdentity:entry.slideIdentity}:null;
  }
  function contextForEmbed(element){
   if(!element?.isConnected)return null;
@@ -243,7 +246,9 @@
      try{
       if(!candidate.postUrl)throw Error('Vídeo temporário sem link permanente verificável; permanece como pendência.');
       if(!same()||!candidate.slideIdentity||!sourceStillMatches(candidate,video,scope)||!currentMediaMatches(candidate,video,scope))throw Error(MediaInline.retry);
-      await MediaCapture.download(video,info,'mp4',true,()=>false,
+      const output=await MediaInline.preferredOutput?.()||'original';
+      if(!same()||!sourceStillMatches(candidate,video,scope)||!currentMediaMatches(candidate,video,scope))throw Error(MediaInline.retry);
+      await MediaCapture.download(video,info,output,true,()=>false,
        ()=>notice('Aguardando o vídeo carregar…'),()=>notice('Processando o vídeo no navegador…'),()=>{
         if(!same()||!sourceStillMatches(candidate,video,scope)||!currentMediaMatches(candidate,video,scope))throw Error(MediaInline.retry);
        });
@@ -251,7 +256,7 @@
      }catch(error){
       issues.push(MediaInline.errorMessage(error,'Vídeo temporário indisponível.'));
       const latest=await chrome.runtime.sendMessage({target:'worker',action:'status'}).catch(()=>null);
-      if(latest?.job?.cancelledByUser===true||/coleta interrompida pelo usuário/i.test(error?.message||'')){
+      if(latest?.job?.cancelledByUser===true||/coleta interrompida pelo usuário|download de vídeo cancelado/i.test(error?.message||'')){
        cancelled=true;break;
       }
      }

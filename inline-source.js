@@ -15,6 +15,14 @@
   return video.currentSrc || video.getAttribute('src') || video.querySelector('source[src]')?.src || '';
  }
 
+ async function preferredOutput() {
+  const allowed = ['mp4', 'quicktime', 'webm', 'mkv', 'original', 'mp3', 'm4a', 'audio-original'];
+  try {
+   const settings = await chrome.storage.local.get(['preferredVideoFormat']);
+   return allowed.includes(settings.preferredVideoFormat) ? settings.preferredVideoFormat : 'original';
+  } catch { return 'original'; }
+ }
+
  async function confirm(item, current, {observed = false, manifest = '', sourceType = ''} = {}) {
   if (!current()) throw Error(retry);
   const response = await chrome.runtime.sendMessage({
@@ -37,5 +45,5 @@
   };
  }
 
- globalThis.MediaInline = {confirm, errorMessage, sourceOf, retry};
+ globalThis.MediaInline = {confirm, errorMessage, sourceOf, retry, preferredOutput};
 })();

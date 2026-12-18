@@ -3,8 +3,7 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');
 const vm=require('node:vm');
-require('../observed-media.js');
-const {bindUniqueTemporaryPlayer}=globalThis.ObservedMedia;
+
 
 const source=fs.readFileSync(path.join(__dirname,'..','web-detector.js'),'utf8');
 
@@ -17,7 +16,7 @@ function setup(){
  const link={href:location.href};
  const label={getAttribute(name){return name==='aria-label'?labels.slide:null;},title:''};
  const control={getAttribute(name){return name==='aria-label'?labels.control:null;},title:''};
- const article={querySelectorAll(selector){
+ const article={getAttribute(){return null;},querySelectorAll(selector){
   if(selector==='*')return [];
   if(selector.includes('/status/'))return [link];
   if(selector.includes('aria-current')||selector.includes('aria-selected')||selector.includes('data-state'))return activeNodes;
@@ -59,7 +58,8 @@ test('não cria prova de slide para carrossel sem indicador observável',()=>{
  h.context.MediaWebDetector.enable();
  const item=h.context.MediaWebDetector.scan().items[0];
  assert.ok(item,'o player continua descoberto');
- assert.equal(item.available,true);
+ assert.equal(item.available,false);
+ assert.equal(item.capture,false);
  assert.equal(item.slideIdentity,'');
 });
 
@@ -68,7 +68,7 @@ test('não usa posição de mídia alheia do post como prova para player reutili
  const avatar={tagName:'IMG'};
  // The post contains an avatar and one reused video element. The video index
  // stays constant when the carousel changes, so it is not a slide identity.
- const article=h.context.document;
+ const article=h.context.document;article.getAttribute=()=>null;
  const articleQuery=selector=>selector==='*'?[]:
   selector.includes('/status/')?[{href:h.location.href}]:
   selector.includes('aria-label')||selector.includes('aria-roledescription')?[{getAttribute:name=>name==='aria-label'?'Next':null,title:''}]:
@@ -146,8 +146,7 @@ test('Reddit: galeria sem marcador de slide não vincula player reutilizado a ou
  const item=context.MediaWebDetector.scan().items[0];
  assert.equal(item.postUrl,location.href);
  assert.equal(item.slideIdentity,'');
- const record={url:'https://cdn.example/media.mp4',status:200,mime:'video/mp4',frameId:0,documentId:'doc-current',page:location.href};
- assert.equal(bindUniqueTemporaryPlayer(record,[record],[{...item,frameId:0,documentId:'doc-current'}]),null);
+ assert.equal(item.capture,false);
 });
 
 test('revalida a publicação e a slide enquanto a captura MSE aguarda trechos',async()=>{

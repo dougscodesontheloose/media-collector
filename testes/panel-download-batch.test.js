@@ -15,7 +15,7 @@ function unknownVideo(id){return {id,kind:'video',url:`https://cdn.example/${id}
 async function run(chosen,{cancelAt='',failAt=''}={}){
  const calls=[];let capturing=false;
  const dependencies={
-  videoMinimumReady:Promise.resolve(),webGeneral:false,tabId:17,
+  webGeneral:false,tabId:17,currentPageKey:'current',report(){},
   requiresAudioEvidence(option){return option?.kind==='video'&&option?.format==='mse';},
   activeVideoMinimum(){return 500;},
   hasVerifiedVideoDimensions(option){return Number(option?.width)>0&&Number(option?.height)>0;},
@@ -51,26 +51,11 @@ test('múltiplas capturas MSE são processadas sequencialmente e convivem com im
  assert.deepEqual(outcome.result.rejected,[]);
 });
 
-test('vídeo direto com áudio desconhecido chega ao worker após validar as dimensões',async()=>{
+test('vídeo direto com áudio desconhecido chega ao worker sem exigir dimensões mínimas',async()=>{
  const outcome=await run([unknownVideo('mp4')]);
  assert.deepEqual(outcome.calls,[{action:'download',id:'mp4'}]);
  assert.equal(outcome.result.count,1);
  assert.deepEqual(outcome.result.rejected,[]);
-});
-
-test('filtro do painel não exige áudio conhecido para HLS ou MP4 processável, mas mantém MSE estrito',()=>{
- const source=fs.readFileSync(path.join(root,'panel.js'),'utf8');
- const match=/function needsVerification\(item\)\{[^\n]+\}/.exec(source);
- assert.ok(match,'needsVerification should remain independently testable');
- const needsVerification=new Function('scope',`with(scope){return (${match[0]});}`)({
-  requiresAudioEvidence(option){return option?.kind==='video'&&option?.format==='mse';},
-  audioKnown(option){return option?.expectedAudio===true||option?.expectedAudio===false;},
-  inspectableStream(option){return option?.kind==='video'&&['hls','dash'].includes(option.format)&&!!option.url;},
-  webGeneral:false
- });
- assert.equal(needsVerification({kind:'video',format:'direct',mp4Direct:true,expectedAudio:null}),false);
- assert.equal(needsVerification({kind:'video',format:'hls',url:'https://cdn.example/video.m3u8'}),false);
- assert.equal(needsVerification({kind:'video',format:'mse',expectedAudio:null}),true);
 });
 
 test('falha de uma captura MSE não descarta as outras mídias válidas',async()=>{

@@ -17,6 +17,17 @@
  function normalizeMime(value){return String(value||'').split(';')[0].trim().toLowerCase();}
  function sourceKey(item){return JSON.stringify([item?.documentId,item?.frameId,item?.url]);}
  function opaqueId(value){let hash=14695981039346656037n;for(const char of String(value)){hash^=BigInt(char.codePointAt(0));hash=BigInt.asUintN(64,hash*1099511628211n);}return hash.toString(16).padStart(16,'0');}
+ // Only reject a player when the response provides explicit contrary evidence.
+ function playerIssue(record){
+  const status=Number(record?.status);
+  if(status===401||status===403)return 'O site recusou a fonte do player (HTTP '+status+'). Reabra a mídia na página e atualize a lista.';
+  if(status===404||status===410)return 'Fonte indisponível ou expirada (HTTP '+status+'). Reabra o player e atualize a lista.';
+  if(status!==200&&status!==206)return '';
+  const mime=normalizeMime(record.mime);
+  if(mime.startsWith('image/'))return 'A fonte retornou uma imagem de prévia. Reproduza a mídia e atualize a lista.';
+  if(mime==='text/html'||mime==='application/json')return 'A resposta não contém áudio ou vídeo. Atualize a fonte.';
+  return '';
+ }
  function inspect(record){
   if(!record||![200,206].includes(Number(record.status)))return null;
   let url;
@@ -59,76 +70,31 @@
    if(playerKeys.has(key)||protectedKeys.has(key))continue;
    const media=inspect(record);
    if(!media)continue;
+   const declared=(players||[]).filter(p=>p.association==='player'&&!p.protected&&p.player&&
+    p.kind===media.kind&&p.declaredSource===media.url&&p.documentId===record.documentId&&p.frameId===record.frameId);
+   const linked=declared.length===1?declared[0].player:null;
    found.set(key,{
     id:'observed:'+record.frameId+':'+opaqueId(key),kind:media.kind,url:media.url,format:media.format,available:true,
     width:0,height:0,site:site||record.site||media.pageOrigin,
     page:record.page||'',sourceOrigin:media.origin,sourceHost:media.sourceHost,pageOrigin:media.pageOrigin,
     documentId:record.documentId,frameId:record.frameId,association:'observed-candidate',
     mime:media.mime,status:media.status,expectedBytes:media.expectedBytes,
-    reason:media.kind==='video'?'Fonte de rede confirmada; não associada a um player. Confirme as dimensões antes de baixar o vídeo.':'Fonte de rede confirmada; não associada a um player.'
+    ...(linked?{declaredBy:linked}:{}),
+    reason:linked?'Fonte declarada pelo player temporário e confirmada na rede. Verifique antes de baixar.':'Fonte de rede confirmada. Associação ao player não verificada.'
    });
   }
   return [...found.values()];
  }
 
- // Binds a network response to a temporary player only when the document and
- // frame contain one unambiguous active video player and one unambiguous
- // confirmed video response. `responses` and `players` are ephemeral scan data;
- // the proof intentionally contains no media URL or signed query parameters.
- function bindUniqueTemporaryPlayer(record,responses,players){
-  if(typeof record?.documentId!=='string'||!record.documentId||!Number.isInteger(record.frameId))return null;
-  const media=inspect(record);
-  if(!media||media.kind!=='video'||!['hls','dash','direct'].includes(media.format)||record.protected===true)return null;
-
-  const sameContext=item=>item?.documentId===record.documentId&&item?.frameId===record.frameId;
-  const candidatesByKey=new Map();
-  for(const response of responses||[]){
-   if(!sameContext(response)||response.protected===true)continue;
-   const candidate=inspect(response);
-   if(!candidate||candidate.kind!=='video'||!['hls','dash','direct'].includes(candidate.format))continue;
-   candidatesByKey.set(sourceKey(response),{response,candidate});
-  }
-  if(candidatesByKey.size!==1||!candidatesByKey.has(sourceKey(record)))return null;
-
-  const activePlayers=(players||[]).filter(player=>sameContext(player)&&player?.kind==='video'&&
-   player?.association==='player'&&player?.active===true);
-  if(!activePlayers.length)return null;
-  const playerIds=new Set(activePlayers.map(player=>player?.player));
-  const rawSources=new Set(activePlayers.map(player=>player?.rawSource));
-  if(playerIds.size!==1||rawSources.size!==1)return null;
-  const player=activePlayers[0];
-  const rawSource=typeof player.rawSource==='string'?player.rawSource:'';
-  const playerId=typeof player.player==='string'?player.player:'';
-  if(!playerId||!/^blob:/i.test(rawSource)||player.protected===true||!!player.mediaKeys)return null;
-  const postUrl=typeof player.parentPostUrl==='string'&&player.parentPostUrl?player.parentPostUrl:
-   typeof player.postUrl==='string'?player.postUrl:'';
-  const postIdentity=typeof player.parentPostIdentity==='string'&&player.parentPostIdentity?player.parentPostIdentity:
-   typeof player.postIdentity==='string'?player.postIdentity:postUrl||record.page||'';
-  const slideIdentity=typeof player.parentSlideIdentity==='string'&&player.parentSlideIdentity?player.parentSlideIdentity:
-   typeof player.slideIdentity==='string'?player.slideIdentity:'';
-  const social=/(^|\.)(?:instagram|x|twitter|reddit|facebook|linkedin)\.com$/i.test(String(player.parentSite||player.site||''));
-  if(social&&(!postUrl||!slideIdentity))return null;
-
-  const selected=candidatesByKey.get(sourceKey(record));
-  return {
-   association:'player-source',
-   playerId,
-   playerSourceId:opaqueId(rawSource),
-   sourceId:opaqueId(sourceKey(selected.response)),
-   sourceOrigin:selected.candidate.origin,
-   documentId:record.documentId,
-   frameId:record.frameId,
-   postUrl:postUrl||record.page||'',
-   postIdentity,
-   slideIdentity,
-   ...(Number.isInteger(player.parentFrameId)?{parentFrameId:player.parentFrameId}:{}),
-   ...(typeof player.parentDocumentId==='string'?{parentDocumentId:player.parentDocumentId}:{}),
-   kind:selected.candidate.kind,
-   format:selected.candidate.format,
-   status:selected.candidate.status,
-   expectedBytes:selected.candidate.expectedBytes
-  };
+ // Never promote an observed response to a blob player by proximity.
+ // Frames can be reused and single-page navigation can keep the document ID.
+ function filterActive(records,documents){
+  const active=new Map((documents||[]).filter(doc=>doc.documentId&&!doc.protected).map(doc=>[doc.frameId,doc]));
+  return records.filter(record=>{
+   const doc=active.get(record.frameId);
+   return doc&&doc.documentId===record.documentId&&(!record.page||
+    record.page.split('#')[0]===doc.frameUrl?.split('#')[0]);
+  });
  }
-
- globalThis.ObservedMedia={inspect,candidates,sourceKey,bindUniqueTemporaryPlayer};
+ globalThis.ObservedMedia={filterActive,inspect,candidates,sourceKey,playerIssue};
 })();

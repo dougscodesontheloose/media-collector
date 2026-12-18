@@ -9,3 +9,4 @@
 .coletor-ig-grid-photo{right:8px!important}
 .coletor-ig-grid-all{right:48px!important}
 .coletor-ig-grid-card:hover>.coletor-ig-grid-photo,.coletor-ig-grid-card:hover>.coletor-ig-grid-all,.coletor-ig-grid-photo:focus-visible,.coletor-ig-grid-all:focus-visible{opacity:1!important}
+.coletor-ig-fallback,.coletor-ig-saved{position:absolute!important;right:10px!important;bottom:10px!important;opacity:.94!important}

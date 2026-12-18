@@ -6,7 +6,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 
 const root = path.join(__dirname, '..');
-const hostName = 'com.media_collector.processor';
+const hostName = 'com.media_collector.processor56';
 const panelSender = {url: 'chrome-extension://teste/panel.html'};
 const socialSender = {url: 'https://www.instagram.com/p/POST123/', tab: {id: 7}};
 
@@ -14,8 +14,8 @@ function event(handlers, name) {
   return {addListener: fn => { handlers[name] = fn; }};
 }
 
-function harness({destination, nativeUnavailable = false, nativeError = 'Native host unavailable in test fixture.'}) {
-  const db = {downloadDestination: structuredClone(destination)};
+function harness({destination, nativeUnavailable = false}) {
+  const db = {downloadDestination: structuredClone(destination), destinationHost56Confirmed: true};
   const session = {};
   const handlers = {};
   const downloads = [];
@@ -69,7 +69,6 @@ function harness({destination, nativeUnavailable = false, nativeError = 'Native 
         nativeMessages.push({api: 'sendNativeMessage', ...structuredClone(message)});
         if (message.action === 'stream-status')
           return {id: message.id, event: 'stream-status', status: 'unknown'};
-        if (message.action === 'destination-get') throw Error(nativeError);
         throw Error('Native host unavailable in test fixture.');
       },
       connectNative(host) {
@@ -136,27 +135,6 @@ function harness({destination, nativeUnavailable = false, nativeError = 'Native 
   return {context, request, changed, db, downloads, nativeMessages, entries};
 }
 
-test('destination-get preserva diagnóstico de host ausente ou ID recusado sem expor caminhos e tokens', async () => {
-  const destination = {mode: 'folder', token: 'destination-secret-token', folder: '/Users/test/Downloads', isDownloads: true};
-  const cases = [
-    ['Specified native messaging host not found. /Users/test/Library/secret.json?token=secret-value', /host not found/i],
-    ['Access to the specified native messaging host is forbidden. /Users/test/Library/secret.json?token=secret-value', /forbidden/i]
-  ];
-  for (const [nativeError, expected] of cases) {
-    const h = harness({destination, nativeError});
-    const result = await h.request('destination-get', {}, panelSender);
-    assert.equal(result.available, false);
-    assert.match(result.nativeError, expected);
-    assert.equal(result.extensionId, 'teste');
-    assert.equal(result.nativeHost, hostName);
-    assert.equal(result.destination.mode, destination.mode);
-    assert.equal(result.destination.token, destination.token);
-    assert.equal(result.destination.folder, destination.folder);
-    assert.equal(result.destination.isDownloads, destination.isDownloads);
-    assert.doesNotMatch(result.nativeError, /secret-value|destination-secret-token|\/Users\/test/);
-  }
-});
-
 function photo(id) {
   return {id: `photo-${id}`, url: `https://cdn.instagram.com/${id}.jpg`, available: true,
     kind: 'image', site: 'instagram.com', page: 'creator', post: 'POST123'};
@@ -164,7 +142,7 @@ function photo(id) {
 
 function directVideo(id) {
   return {id: `video-${id}`, url: `https://cdn.instagram.com/${id}.mp4`, available: true,
-    kind: 'video', format: 'direct', output:'original', mp4Direct: true, expectedBytes: 5, expectedAudio: true, width: 720, height: 720,
+    kind: 'video', format: 'direct', mp4Direct: true, expectedBytes: 5,
     site: 'instagram.com', page: 'creator', post: 'POST123'};
 }
 
@@ -220,6 +198,15 @@ test('um enqueue social em lote grava imagens e vídeo no mesmo destino persiste
   }
 });
 
+test('enqueue social aplica formato salvo aos vídeos sem alterar imagens', async () => {
+  const h = harness({destination:{mode:'folder',token:'custom-token',folder:'/tmp/selected'},nativeUnavailable:true});
+  h.db.preferredVideoFormat='webm';
+  await h.request('enqueue',{items:[photo('first'),directVideo('second')],skip:false},socialSender);
+  const state=await h.request('status');
+  assert.equal(state.job.items[0].kind,'image');
+  assert.equal(state.job.items[1].output,'webm');
+});
+
 test('auxiliar indisponível pausa o lote até uma decisão explícita e preserva o destino', async () => {
   const destination = {mode: 'folder', token: 'custom-token', folder: '/Users/test/Media/Escolhidos'};
   const h = harness({destination, nativeUnavailable: true});
@@ -247,6 +234,23 @@ test('auxiliar indisponível pausa o lote até uma decisão explícita e preserv
   assert.equal(h.downloads.length, 0);
 });
 
+test('ausência da API nativa pausa antes de iniciar download no navegador', async t => {
+  const destination = {mode:'folder',token:'custom-token',folder:'/Users/test/Media/Escolhidos'};
+  for (const item of [photo('api-missing'), directVideo('api-missing')]) {
+    await t.test(item.kind, async () => {
+      const h = harness({destination});
+      delete h.context.chrome.runtime.connectNative;
+      h.context.fetch = async url => mediaResponse(url);
+      await h.request('enqueue', {items:[item],skip:false}, socialSender);
+      const state = await h.request('status');
+      assert.equal(state.job.status,'paused');
+      assert.equal(state.job.current.awaitingBrowserFallback,true);
+      assert.equal(state.job.current.item.destination.token,destination.token);
+      assert.equal(h.downloads.length,0);
+    });
+  }
+});
+
 test('fallback pelo navegador só começa após confirmação e mantém publicação no destino escolhido', async () => {
   const destination = {mode: 'folder', token: 'custom-token', folder: '/Users/test/Media/Escolhidos'};
   const h = harness({destination, nativeUnavailable: true});
@@ -269,4 +273,186 @@ test('fallback pelo navegador só começa após confirmação e mantém publica�
     'iniciar o fallback pelo navegador não equivale a confirmar gravação na pasta final');
   assert.equal(state.job.current.item.destination.token, destination.token);
   assert.equal(h.db.downloadDestination.token, destination.token);
+});
+
+
+test('pasta personalizada antiga exige nova escolha antes de enfileirar', async () => {
+  const destination = {mode: 'folder', token: 'old-token', folder: '/Users/test/Old'};
+  const h = harness({destination});
+  delete h.db.destinationHost56Confirmed;
+  const result = await h.request('enqueue', {items: [photo('one')], skip: false}, socialSender);
+  assert.match(result.error, /Escolha novamente/);
+  assert.equal(h.downloads.length, 0);
+  assert.equal(h.db.downloadDestination.token, 'old-token');
+});
+
+test('painel habilita seletor quando destino legado exige nova escolha', async () => {
+  const h = harness({destination:{mode:'folder',token:'old-token',folder:'/Users/test/Old'}});
+  delete h.db.destinationHost56Confirmed;
+  h.context.chrome.runtime.sendNativeMessage = async (_host, message) => ({id:message.id,event:'done',destination:'documents'});
+  const source = fs.readFileSync(path.join(root,'panel.js'),'utf8');
+  const ask = source.slice(source.indexOf('async function askWorker('),source.indexOf('\nfunction report('));
+  const refresh = source.slice(source.indexOf('async function refreshDestination()'),source.indexOf('\nasync function chooseSaveDestination('));
+  const elements = Object.fromEntries(['destination-help','destination-command','destination-diagnostic','destination-choose','destination-downloads','destination-status'].map(id=>[id,{disabled:id==='destination-choose',checked:true}]));
+  const panel = vm.createContext({
+    chrome:{runtime:{id:'teste',sendMessage:message=>h.request(message.action,message,panelSender)}},
+    $:id=>elements[id]
+  });
+  vm.runInContext(`let nativeDestination=false; ${ask}\n${refresh}`,panel);
+  await vm.runInContext('refreshDestination()',panel);
+  assert.equal(elements['destination-choose'].disabled,false);
+  assert.equal(elements['destination-downloads'].checked,false);
+  assert.match(elements['destination-status'].textContent,/Escolha novamente/);
+  assert.match(elements['destination-command'].textContent,/install_56\.py/);
+});
+
+test('fila antiga com pasta personalizada não retoma após atualização', async () => {
+  const destination = {mode: 'folder', token: 'old-token', folder: '/Users/test/Old'};
+  const h = harness({destination});
+  h.db.job = {status: 'paused', items: [{...photo('old'), destination}], next: 0, done: 0, failed: 0, errors: [], current: null, total: 1};
+  const result = await h.request('pause', {}, panelSender);
+  assert.match(result.error, /Cancele a fila antiga/);
+  assert.equal(h.db.job.status, 'paused');
+  assert.equal(h.db.job.destinationReselectionRequired, true);
+  assert.equal(h.downloads.length, 0);
+  assert.equal(h.nativeMessages.filter(m => m.action === 'stream-start').length, 0);
+});
+
+
+test('destino interno legado exige confirmação antes de enfileirar', async () => {
+  const h = harness({destination: {mode: 'folder', token: 'documents', folder: '/Users/test/Documents/Media Collector/Mídias'}});
+  delete h.db.destinationHost56Confirmed;
+  const result = await h.request('enqueue', {items: [photo('default')], skip: false}, socialSender);
+  assert.match(result.error, /Escolha novamente/);
+  assert.equal(h.downloads.length, 0);
+});
+
+test('Downloads legado exige nova seleção e destino do navegador continua válido', async () => {
+  const old = harness({destination:{mode:'folder',token:'downloads-token',folder:'/Users/test/Downloads',isDownloads:true}});
+  delete old.db.destinationHost56Confirmed;
+  assert.match((await old.request('enqueue',{items:[photo('old-downloads')]},socialSender)).error,/Escolha novamente/);
+  assert.equal(old.downloads.length,0);
+  const browser = harness({destination:{mode:'browser'}});
+  delete browser.db.destinationHost56Confirmed;
+  assert.equal((await browser.request('enqueue',{items:[photo('browser')]},socialSender)).ok,true);
+  assert.equal(browser.downloads.length,1);
+});
+
+test('diagnóstico não grava e teste usa apenas a pasta persistida pelo painel',async()=>{
+ const destination={mode:'folder',token:'pasta-autorizada',folder:'/tmp/MC'};
+ const h=harness({destination}),calls=[];
+ h.context.chrome.runtime.sendNativeMessage=async(host,m)=>{
+  assert.equal(host,hostName);calls.push(m.action);
+  if(m.action==='ping')return {id:m.id,event:'pong',protocol:57,ffmpeg:false};
+  assert.equal(m.destination,destination.token);
+  return {id:m.id,event:'done',folder:destination.folder,freeBytes:4096};
+ };
+ assert.ok((await h.request('destination-test',{},socialSender)).error);
+ assert.equal((await h.request('destination-diagnose',{},panelSender)).compatible,true);
+ assert.deepEqual(calls,['ping']);
+ assert.equal((await h.request('destination-test',{destination:'outra'},panelSender)).freeBytes,4096);
+ assert.deepEqual(calls,['ping','ping','destination-test']);
+ assert.equal(h.downloads.length,0);
+});
+test('auxiliar antigo não recebe teste de gravação',async()=>{
+ const h=harness({});
+ h.context.chrome.runtime.sendNativeMessage=async(host,m)=>({id:m.id,event:'pong',version:2});
+ assert.equal((await h.request('destination-diagnose',{},panelSender)).compatible,false);
+ assert.match((await h.request('destination-test',{},panelSender)).error,/Atualize/);
+});
+
+test('403 autorizado vale apenas para o lote existente, preserva staging, publicação e destino',async()=>{
+ const destination={mode:'folder',token:'custom-token',folder:'/Users/test/Media'};
+ const h=harness({destination});
+ h.context.fetch=async()=>new Response('denied',{status:403});
+ const published=[];
+ h.context.chrome.runtime.sendNativeMessage=async(host,msg)=>{
+  assert.equal(msg.action,'publish-download');published.push(msg);
+  return {event:'done',filename:destination.folder+'/'+msg.filename};
+ };
+ await h.request('enqueue',{items:[directVideo('a'),directVideo('b')]},socialSender);
+ await until(()=>h.db.job?.status==='paused');
+ const first=h.db.job.current.stageId;
+ assert.equal(h.db.job.current.fallbackStatus,403);
+ assert.equal(h.downloads.length,0);
+ await h.request('browser-fallback-confirm',{batch:true},panelSender);
+ await h.request('enqueue',{items:[directVideo('new')]},socialSender);
+ for(const id of [1,2]){
+  await until(()=>h.entries.has(id));
+  const entry=h.entries.get(id);
+  assert.equal(entry.opt.saveAs,false);
+  assert.ok(entry.opt.filename.includes(h.db.job.current.stageId));
+  Object.assign(entry,{filename:'/Users/test/Downloads/'+entry.opt.filename,mime:'video/mp4',fileSize:5});
+  await h.changed(id,'complete');
+  assert.equal(published[id-1].destination,destination.token);
+ }
+ await until(()=>h.db.job?.status==='paused');
+ assert.equal(published[0].id,first);
+ assert.equal(h.db.job.done,2);assert.equal(h.downloads.length,2);
+});
+
+test('retry-failed retoma só falhas uma vez e mantém o destino anterior',async()=>{
+ const h=harness({destination:{mode:'browser'}});
+ await h.request('download',{items:[photo('a'),photo('b')]},panelSender);
+ await h.changed(1,'complete');
+ await h.changed(2,'interrupted');
+ assert.equal(h.db.job.retryCount,1);
+ h.db.downloadDestination={mode:'folder',token:'other'};
+ const r=await h.request('retry-failed',{},panelSender);
+ assert.equal(r.count,1);assert.equal(h.downloads.length,3);
+ assert.equal(h.downloads[2].url,photo('b').url);
+ assert.equal(h.db.job.current.item.destination.mode,'browser');
+ assert.ok((await h.request('retry-failed',{},panelSender)).error);
+ await h.changed(3,'complete');
+ assert.equal(h.db.job.retryCount,0);
+});
+
+test('fonte expirada só muda após confirmação no documento do mesmo player',async()=>{
+ const h=harness({destination:{mode:'folder',token:'custom',folder:'/tmp/MC'}});
+ const item={...directVideo('fresh'),tabId:4,documentId:'doc',player:'p1'};
+ const fresh=item.url+'?token=renewed', calls=[];
+ h.context.chrome.scripting={executeScript:async({target,args})=>{
+  assert.equal(target.tabId,4);assert.equal(target.documentIds[0],'doc');
+  assert.equal(args[0],'p1');assert.equal(args[1],item.url);
+  return [{result:{url:fresh,format:'direct'}}];
+ }};
+ h.context.fetch=async url=>{
+  calls.push(url);
+  return url===fresh?new Response('video',{headers:{'content-type':'video/mp4'}}):new Response('',{status:410});
+ };
+ await h.request('enqueue',{items:[item]},socialSender);
+ await until(()=>h.db.job?.status==='finished');
+ assert.equal(h.db.job.done,1);
+ assert.deepEqual(calls,[item.url,fresh]);
+});
+
+test('401 não concede autorização de lote e nova tentativa usa a mesma pasta',async()=>{
+ const h=harness({destination:{mode:'folder',token:'custom',folder:'/tmp/MC'}});
+ h.context.fetch=async()=>new Response('',{status:401});
+ await h.request('enqueue',{items:[photo('one')]},socialSender);
+ await until(()=>h.db.job?.status==='paused');
+ assert.match(h.db.job.current.fallbackError,/sessão autorizada/);
+ assert.ok((await h.request('retry-current',{},socialSender)).error);
+ h.context.fetch=async()=>new Response('image',{headers:{'content-type':'image/png'}});
+ await h.request('retry-current',{},panelSender);
+ await until(()=>h.db.job?.status==='finished');
+ assert.equal(h.nativeMessages.find(m=>m.action==='stream-start').destination,'custom');
+ assert.equal(h.downloads.length,0);
+});
+
+test('Instagram MSE usa o destino pontual da aba e rejeita autorizações vencidas ou trocadas',async()=>{
+ const h=harness({destination:{mode:'browser'}});
+ h.context.ensureProcessor=async()=>{};
+ h.context.processor=async()=>({ok:true});
+ const sender={...socialSender,frameId:0,documentId:'doc'};
+ const data={item:{postUrl:sender.url,grant:'test'},duration:5,tracks:['video/mp4']};
+ const destination={mode:'folder',token:'custom'};
+ for(const [tabId,expires] of [[7,0],[8,Date.now()+60000],[7,Date.now()+60000]]){
+  await h.context.chrome.storage.session.set({'ig-destination:test':{tabId,expires,destination}});
+  const response=await h.request('mse-prepare',data,sender);
+  if(tabId!==7||!expires){assert.match(response.error,/expirado/);continue;}
+  assert.ok(response.token,response.error);
+  assert.equal(h.db.job.current.item.destination.token,'custom');
+  assert.equal(h.db.job.current.item.grant,undefined);
+ }
 });
