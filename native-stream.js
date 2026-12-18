@@ -12,11 +12,14 @@
  function b64(bytes){let s='';for(let i=0;i<bytes.length;i+=8192)s+=String.fromCharCode(...bytes.subarray(i,i+8192));return btoa(s);}
  async function transfer(port,response,config){
   const {id,filename,category,destination,kind,expectedBytes,expectedDuration,expectedAudio,signal,onProgress,waitIfPaused,onStart,onDispatch,onFinishing}=config;
-  if(!response||response.status!==200||!response.body||response.headers?.get('content-range'))throw Error('A fonte não forneceu um arquivo completo.');
+  const range=response?.headers?.get('content-range');
+  const full=response?.status===206&&/^bytes 0-(\d+)\/(\d+)$/i.exec(range||'');
+  if(!response?.body||(response.status===200?range:!full||Number(full[1])+1!==Number(full[2])||response.headers.get('content-encoding')))throw Error('A fonte não forneceu um arquivo completo.');
   const mime=(response.headers?.get('content-type')||'').split(';')[0].trim().toLowerCase();
   if(/^(?:text\/html|application\/(?:json|xml)|text\/plain)$/.test(mime))throw Error('A fonte retornou uma página em vez da mídia.');
   const lengthText=response.headers?.get('content-encoding')?null:response.headers?.get('content-length');
-  const length=lengthText&&/^\d+$/.test(lengthText)?Number(lengthText):null;
+  let length=lengthText&&/^\d+$/.test(lengthText)?Number(lengthText):null;
+  if(full){if(length!==null&&length!==Number(full[2]))throw Error('Intervalo incompleto.');length=Number(full[2]);}
   if(length!==null&&(!Number.isSafeInteger(length)||length<=0||length>50*1024**3))throw Error('Tamanho da mídia inválido.');
   if(expectedBytes!=null&&(!Number.isSafeInteger(expectedBytes)||expectedBytes<=0||(length!==null&&length!==expectedBytes)))throw Error('Tamanho da mídia não corresponde à fonte.');
   let awaiting=null,disconnected=false,started=false,reader,offset=0;const hash=new SHA256();

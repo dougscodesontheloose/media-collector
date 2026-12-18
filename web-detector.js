@@ -1,12 +1,14 @@
 /* Scanned only when the user opens or refreshes the panel. */
 (() => {
  if (globalThis.MediaWebDetector) return;
+ const bindings=new WeakMap();
+ const protectedPlayer=el=>!!el.mediaKeys||!!globalThis.__mcEncryptedPlayers?.has(el);
  const mediaSelector = 'video,audio';
  let captureEnabled=false;
  const players=new Map(),ids=new WeakMap();
  function roots(root, result) {
   result.push(root);
-  if (root.shadowRoot) roots(root.shadowRoot, result);
+  if(root.shadowRoot)roots(root.shadowRoot,result);
   for (const element of root.querySelectorAll('*')) {
    if (element.shadowRoot) roots(element.shadowRoot, result);
   }
@@ -26,24 +28,81 @@
   if (!source) return null;
   try {
    const url = new URL(source, document.baseURI);
-   return ['https:', 'http:'].includes(url.protocol) ? url.href : null;
+   return !url.username&&!url.password&&['https:', 'http:'].includes(url.protocol) ? url.href : null;
   } catch { return null; }
  }
- function format(url) {
+ function mime(value){
+  return (value||'').split(';')[0].trim().toLowerCase();
+ }
+ function responseType(url){
+  return mime(globalThis.performance?.getEntriesByName?.(url,'resource')?.at(-1)?.contentType);
+ }
+ function adaptive(type){
+  if(/^(?:application|audio)\/(?:vnd\.apple\.mpegurl|x-mpegurl|mpegurl)$/.test(type))return 'hls';
+  return type==='application/dash+xml'?'dash':'';
+ }
+ function declaredType(element,url){
+  for(const node of [element,...element.querySelectorAll('source[src],source[data-src]')]){
+   if(absolute(node.getAttribute('src'))===url||absolute(node.getAttribute('data-src'))===url){
+    const type=mime(node.getAttribute('type'));
+    if(type)return type;
+   }
+  }
+  return '';
+ }
+ function format(url,element) {
+  const stream=adaptive(responseType(url))||adaptive(declaredType(element,url));
+  if(stream)return stream;
   const path = new URL(url).pathname.toLowerCase();
   if (/\.m3u8$/.test(path)) return 'hls';
   if (/\.mpd$/.test(path)) return 'dash';
   return 'direct';
  }
  function sources(element){
-  return [element.currentSrc,element.getAttribute('src'),
-   ...[...element.querySelectorAll('source[src]')].map(source=>source.getAttribute('src'))].filter(Boolean);
+  const poster=absolute(element.getAttribute('poster'));
+  const children=[...element.querySelectorAll('source[src],source[data-src]')]
+   .filter(node=>!/^image\//i.test((node.getAttribute('type')||'').trim()));
+  const playable=raw=>{
+   if(!raw?.trim()||/^data:image\//i.test(raw.trim()))return false;
+   const url=absolute(raw);
+   return /^blob:/i.test(raw.trim()) || (url && url!==poster && !/\.(?:avif|bmp|gif|ico|jpe?g|png|svg|webp)$/i.test(new URL(url).pathname));
+  };
+  const nodes=[element,...children];
+  const active=[element.currentSrc,...nodes.map(node=>node.getAttribute('src'))].filter(playable);
+  const usable=active.filter(raw=>!previewResponse(absolute(raw)));
+  if(usable.length)return usable;
+  // Lazy attributes can also contain preview images. Accept a media path or matching MIME evidence.
+  const suffix=element.tagName==='AUDIO' ? /\.(?:aac|flac|m4a|mp3|oga|ogg|opus|wav|webm|m3u8|mpd)$/i :
+   /\.(?:m4v|mov|mp4|ogv|webm|m3u8|mpd)$/i;
+  const lazy=[];
+  for(const node of nodes){
+   const raw=node.getAttribute('data-src');
+   const url=absolute(raw);
+   if(!url||!playable(raw)||previewResponse(url))continue;
+   const declared=mime(node.getAttribute('type'));
+   const observed=responseType(url);
+   const matches=type=>adaptive(type)||type.startsWith(element.tagName==='AUDIO'?'audio/':'video/');
+   if(declared&&!matches(declared))continue;
+   if(observed&&observed!=='application/octet-stream'&&!matches(observed))continue;
+   if(matches(observed)||matches(declared)||suffix.test(new URL(url).pathname))lazy.push(raw);
+  }
+  return lazy.length?lazy:active;
  }
- function audioPresence(element){
-  if(Array.isArray(element.audioTracks)||element.audioTracks&&Number.isInteger(element.audioTracks.length))return element.audioTracks.length>0;
-  if(typeof element.mozHasAudio==='boolean')return element.mozHasAudio;
-  if(Number(element.webkitAudioDecodedByteCount)>0)return true;
-  return null;
+ // Early responses may predate the worker's per-tab inventory. Only use
+ // explicit MIME evidence for the same URL in this document.
+ function previewResponse(url){
+  if(!url)return false;
+  return responseType(url).startsWith('image/');
+ }
+ // Keep identity-bearing query fields (e.g. id, variant, quality) and fragments.
+ // Never synthesize a signature. A replacement must already exist on this player.
+ function asset(raw){
+  const url=new URL(raw);
+  for(const name of [...url.searchParams.keys()]){
+   if(/^(?:token|signature|sig|expires|exp|policy|key-pair-id|x-amz-(?:signature|date|expires|security-token|credential))$/i.test(name))
+    url.searchParams.delete(name);
+  }
+  return url.href;
  }
  function opaqueSignature(value){let hash=2166136261;for(const char of String(value)){hash=Math.imul(hash^char.charCodeAt(0),16777619);}return(hash>>>0).toString(16).padStart(8,'0');}
  function slideIdentity(element,scope){
@@ -141,7 +200,7 @@
   return {postUrl,post,postIdentity:postUrl,slideIdentity:scope?slideIdentity(element,scope):social?'':'media:1'};
  }
  function frameEmbeds(){
-  return roots(document,[]).flatMap(root=>[...root.querySelectorAll('iframe')]).map(frame=>{
+  return roots(document,[]).flatMap(root=>[...root.querySelectorAll('iframe')]).filter(frame=>frame.tagName==='IFRAME').map(frame=>{
    const src=absolute(frame.getAttribute('src')||frame.src||'');
    if(!src)return null;
    const context=currentPostContext(frame);
@@ -149,21 +208,57 @@
     postIdentity:context.postIdentity,slideIdentity:context.slideIdentity};
   }).filter(Boolean);
  }
+ function context(element){
+  const owner=closestAcrossRoots(element,'article,[role="article"],shreddit-post,[data-post-id],[data-media-id],[data-video-id]');
+  const postContext=currentPostContext(element);
+  const mark=[location.href,element.getAttribute('poster'),postContext.postUrl,postContext.postIdentity,postContext.slideIdentity];
+  for(const node of [owner,element]){
+   for(const attr of ['id','data-post-id','data-media-id','data-video-id','data-permalink'])
+    mark.push(node?.getAttribute(attr));
+  }
+  return {owner,mark:JSON.stringify(mark),postContext};
+ }
+ function matches(binding,ctx){
+  return binding&&binding.owner===ctx.owner&&binding.mark===ctx.mark;
+ }
+ function revalidate(id,url){
+  const element=players.get(id);
+  if(!element?.isConnected||protectedPlayer(element)||element.srcObject)return null;
+  const binding=bindings.get(element);
+  if(!matches(binding,context(element))||!binding.urls.has(url))return null;
+  const candidates=[...new Set(sources(element).map(absolute).filter(Boolean))];
+  const key=asset(url);
+  const current=candidates.filter(candidate=>asset(candidate)===key);
+  if(current.length!==1||previewResponse(current[0]))return null;
+  if(current[0]!==url){
+   const original=new URL(url);
+   if(!/\.(?:mp4|m4v|webm|mov|ogv|mkv|m3u8|mpd|mp3|m4a|aac|wav|ogg|flac|opus)$/i.test(original.pathname))return null;
+  }
+  return {url:current[0],format:format(current[0],element)};
+ }
  function scan() {
+  for(const [key,element] of players)if(!element.isConnected){players.delete(key);ids.delete(element);bindings.delete(element);}
   const items = [], elements = [];
   const allRoots = roots(document, []);
   for (const root of allRoots) elements.push(...root.querySelectorAll(mediaSelector));
   for (const [index, element] of elements.entries()) {
    const kind = element.tagName === 'AUDIO' ? 'audio' : 'video';
+   const box=element.getBoundingClientRect?.();
+   const renderedArea=box&&box.width>0&&box.height>0&&element.checkVisibility?.({visibilityProperty:true,opacityProperty:true})!==false
+    ?Math.round(box.width*box.height):0;
    const duration = Number.isFinite(element.duration) && element.duration > 0 ? element.duration : null;
+   const ctx=context(element);
+   if(!matches(bindings.get(element),ctx)){
+    players.delete(ids.get(element));
+    ids.delete(element);
+    bindings.set(element,{...ctx,urls:new Set(),captureSources:new Set()});
+   }
    if(!ids.has(element)){const key=crypto.randomUUID?.()||Array.from(crypto.getRandomValues(new Uint32Array(4)),n=>n.toString(16)).join('-');ids.set(element,key);players.set(key,element);}
    const player = ids.get(element);
    const playerLabel = element.getAttribute('aria-label') || element.getAttribute('title') || 'Player ' + (index + 1);
-   const postContext=currentPostContext(element);
    const general = !/(^|\.)(instagram\.com|x\.com|twitter\.com|reddit\.com)$/i.test(location.hostname);
    const currentSource = element.currentSrc;
-   const protectedMedia = !!element.mediaKeys;
-   const active = element.isConnected && !element.ended && element.readyState >= 2;
+   const protectedMedia = protectedPlayer(element);
    const rawSources = sources(element);
    const seen = new Set();
    if (!rawSources.length) rawSources.push('');
@@ -173,76 +268,65 @@
     if (seen.has(key)) continue;
     seen.add(key);
     const blob=/^blob:/.test(raw);
-    const capture=blob && captureEnabled && kind==='video' && !protectedMedia && element.getRootNode()===document;
+    const social=/(^|\.)(?:instagram|x|twitter|reddit|facebook|linkedin)\.com$/i.test(location.hostname);
+    const capture=blob && captureEnabled && kind==='video' && !protectedMedia && element.getRootNode()===document &&
+     (!social||!!ctx.postContext.postUrl&&!!ctx.postContext.slideIdentity);
+    if(capture)bindings.get(element).captureSources.add(raw);
+    const preview=previewResponse(url);
+    if(url&&!protectedMedia&&!preview){
+     const urls=bindings.get(element).urls;
+     urls.delete(url);urls.add(url);
+     if(urls.size>100)urls.delete(urls.values().next().value);
+    }
     const unknown = !url;
     const current = !general || raw === currentSource || url && url === absolute(currentSource);
     const reason = protectedMedia ? 'Player com proteção de mídia.' :
+     preview ? 'A fonte retornou uma imagem de prévia. Reproduza a mídia e atualize a lista.' :
      capture ? 'Fonte temporária em captura. Os trechos precisam cobrir toda a reprodução.' :
      blob ? 'Fonte temporária. Ative a captura e reabra o player nesta página.' :
      unknown ? 'Inicie a reprodução para o player disponibilizar a fonte.' : '';
     items.push({
-     id: player + ':' + (url || raw || 'temporaria'), kind, url: url || '', source: capture ? raw : '', format: capture ? 'mse' : url ? format(url) : '',
-     available: (!!url || capture) && !protectedMedia, reason,
+     id: player + ':' + (url || raw || 'temporaria'), kind, url: url || '', source: capture ? raw : '', format: capture ? 'mse' : url ? format(url,element) : '',
+     protected:protectedMedia, available: (!!url || capture) && !protectedMedia && !preview, reason,
      width: current ? element.videoWidth || (general ? 0 : element.clientWidth) : 0,
      height: current ? element.videoHeight || (general ? 0 : element.clientHeight) : 0,
      duration: current ? duration : null, capture,
-     site: location.hostname, page: '', contextPage:location.href, player, playerLabel,...postContext,
-     association: 'player', expectedAudio: kind === 'audio' ? true : audioPresence(element),
-     active: current && active, rawSource: current ? String(currentSource || raw) : '',
-     protected: protectedMedia, mediaKeys: protectedMedia
+     declaredSource:blob&&!protectedMedia?absolute(element.getAttribute('data-src')):null,
+     poster:kind==='video'?absolute(element.getAttribute('poster')):null, site: location.hostname, page: '', contextPage:location.href, ...ctx.postContext, player, playerLabel,
+     renderedArea, association: 'player', expectedAudio: kind === 'audio' ? true : null
     });
    }
   }
- return {items,frameUrl:location.href,embeds:frameEmbeds(),directChildOfTop:
-  typeof window!=='undefined'&&window!==window.top&&window.parent===window.top};
+  return {items,frameUrl:location.href,embeds:frameEmbeds(),directChildOfTop:
+   typeof window!=='undefined'&&window!==window.top&&window.parent===window.top};
  }
  function enable(){captureEnabled=true;return true;}
  function confirm(id,url){
   const element=players.get(id);
-  return !!element?.isConnected&&!element.mediaKeys&&sources(element).some(source=>absolute(source)===url);
- }
- function metadataTemporary(id,rawSource){
-  const element=players.get(id);
-  if(!element?.isConnected||element.mediaKeys||!/^blob:/i.test(rawSource||'')||
-     (element.currentSrc||element.src)!==rawSource||!element.videoWidth||!element.videoHeight)return null;
-  return {width:element.videoWidth,height:element.videoHeight,
-   duration:Number.isFinite(element.duration)?element.duration:null,expectedAudio:audioPresence(element)};
+  return !!element?.isConnected&&!protectedPlayer(element)&&matches(bindings.get(element),context(element))&&bindings.get(element).urls.has(url)&&!previewResponse(url)&&sources(element).some(source=>absolute(source)===url);
  }
  async function capture(id,source,output,expectedContext={}){
-  const element=players.get(id);
-  if(!element?.isConnected||(element.currentSrc||element.src)!==source||!captureEnabled)throw Error('O player ou sua mídia mudou. Atualize a lista.');
-  if(element.mediaKeys)throw Error('Este vídeo usa proteção e não pode ser processado.');
-  const samePage=(expected,current)=>{
-   try{const a=new URL(expected),b=new URL(current);return a.origin===b.origin&&a.pathname===b.pathname&&a.search===b.search;}
-   catch{return false;}
-  };
-  const context=currentPostContext(element);
-  const social=/(^|\.)(?:instagram|x|twitter|reddit|facebook|linkedin)\.com$/i.test(location.hostname);
-  if(expectedContext.page&&!samePage(expectedContext.page,location.href)||
-     expectedContext.postUrl&&expectedContext.postUrl!==context.postUrl||
-     expectedContext.postIdentity&&expectedContext.postIdentity!==context.postIdentity||
-     expectedContext.slideIdentity&&expectedContext.slideIdentity!==context.slideIdentity||
-     social&&(!context.postUrl||!context.slideIdentity))
-   throw Error('A página, publicação ou slide mudou. Atualize a lista e tente novamente.');
+  const element=players.get(id),binding=element&&bindings.get(element);
   const ensureCurrent=()=>{
-   const latest=currentPostContext(element);
-   if(!element.isConnected||(element.currentSrc||element.src)!==source||!captureEnabled||
-      expectedContext.page&&!samePage(expectedContext.page,location.href)||
-      expectedContext.postUrl&&expectedContext.postUrl!==latest.postUrl||
-      expectedContext.postIdentity&&expectedContext.postIdentity!==latest.postIdentity||
-      expectedContext.slideIdentity&&expectedContext.slideIdentity!==latest.slideIdentity||
-      social&&(!latest.postUrl||!latest.slideIdentity))
+   if(!element?.isConnected||protectedPlayer(element)||element.srcObject||
+      (element.currentSrc||element.src)!==source||!captureEnabled||!binding?.captureSources.has(source))
+    throw Error('O player ou sua mídia mudou. Atualize a lista.');
+   const latest=context(element);
+   if(!matches(binding,latest)||
+      expectedContext.page!==location.href||
+      expectedContext.postUrl!==latest.postContext.postUrl||
+      expectedContext.postIdentity!==latest.postContext.postIdentity||
+      expectedContext.slideIdentity!==latest.postContext.slideIdentity)
     throw Error('A página, publicação ou slide mudou durante a captura. Atualize a lista e tente novamente.');
   };
-  return MediaCapture.download(element,{site:location.hostname,page:'',postUrl:context.postUrl||location.href,
-   post:context.post||'',mediaPosition:context.mediaPosition},output,true,()=>false,undefined,undefined,ensureCurrent);
+  ensureCurrent();
+  return MediaCapture.download(element,{site:location.hostname,page:'',postUrl:location.href},output,true,()=>false,undefined,undefined,ensureCurrent);
  }
 
  function directMP4(id,url){
-  if(!confirm(id,url)||format(url)!=='direct')return false;
   const element=players.get(id);
-  const typed=[...element.querySelectorAll('source[src]')].some(source=>
-   absolute(source.getAttribute('src'))===url&&source.type.split(';')[0].trim().toLowerCase()==='video/mp4');
+  if(!confirm(id,url)||format(url,element)!=='direct')return false;
+  const typed=declaredType(element,url)==='video/mp4';
   return typed||/\.mp4$/i.test(new URL(url).pathname);
  }
  async function metadata(id,url){
@@ -257,10 +341,10 @@
   while(Date.now()<until){
    if(!confirm(id,url)||element.error)return null;
    if(absolute(element.currentSrc)===url&&element.videoWidth&&element.videoHeight)
-    return {width:element.videoWidth,height:element.videoHeight,duration:Number.isFinite(element.duration)?element.duration:null,expectedAudio:audioPresence(element)};
+    return {width:element.videoWidth,height:element.videoHeight,duration:Number.isFinite(element.duration)?element.duration:null};
    await new Promise(resolve=>setTimeout(resolve,100));
   }
   return null;
  }
- globalThis.MediaWebDetector = {scan,enable,confirm,directMP4,metadata,metadataTemporary,capture};
+ globalThis.MediaWebDetector = {scan,enable,confirm,revalidate,directMP4,metadata,capture};
 })();

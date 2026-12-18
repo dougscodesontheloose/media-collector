@@ -18,14 +18,14 @@ function fakeImage(src){
   getBoundingClientRect(){return {width:200,height:200,left:0,top:0,right:200,bottom:200};}};
 }
 
-async function runBatch(cancelledByUser,changeSlideDuringCapture=false){
+async function runBatch(cancelledByUser,changeSlideDuringCapture=false,{output, captureError='erro local de captura'}={}){
  const videos=[fakeVideo('blob:first'),fakeVideo('blob:second'),fakeVideo('https://cdn.example/direct.mp4')];
  const image=fakeImage('https://cdn.example/photo.jpg');
  const media=[...videos,image],postUrl='https://www.facebook.com/douglas/posts/12345/';
  const anchor={href:postUrl,getAttribute(name){return name==='href'?postUrl:null;}};
  let slide='Slide 1 of 2';
  const slideLabel={getAttribute(name){return name==='aria-label'?slide:null;},title:''},controlLabel={getAttribute(name){return name==='aria-label'?'Next':null;},title:''};
- const listeners={},notices=[],messages=[],scope={isConnected:true,
+ const listeners={},notices=[],messages=[],formats=[],scope={isConnected:true,
   classList:{add(){},remove(){}},matches(){return false;},closest(){return null;},contains(element){return media.includes(element);},
   getAttribute(name){return name==='data-pagelet'?'FeedUnit_12345':null;},
   getBoundingClientRect(){return {width:500,height:500,left:0,top:0,right:500,bottom:500};},
@@ -49,8 +49,8 @@ async function runBatch(cancelledByUser,changeSlideDuringCapture=false){
   MediaCore:{absolute(raw,base){try{if(typeof raw!=='string'||!raw)return null;const value=new URL(raw,base);return /^https?:$/.test(value.protocol)?value.href:null;}catch{return null;}},
    bestSource(raw){return raw||'';},key(url){const value=new URL(url);value.hash='';return value.href;}},
   MediaAdapters:{select(){return{id:'facebook'};}},
-  MediaInline:{retry:'A mídia mudou.',sourceOf(video){return video.currentSrc||video.src;},confirm:async item=>item,errorMessage(error){return error?.message||'Falha';}},
-  MediaCapture:{async download(...args){context.captureCalls++;if(changeSlideDuringCapture){slide='Slide 2 of 2';args[7]?.();}throw Error('erro local de captura');}},captureCalls:0,
+  MediaInline:{retry:'A mídia mudou.',sourceOf(video){return video.currentSrc||video.src;},confirm:async item=>item,errorMessage(error){return error?.message||'Falha';},preferredOutput:async()=>output},
+  MediaCapture:{async download(...args){context.captureCalls++;formats.push(args[2]);if(changeSlideDuringCapture){slide='Slide 2 of 2';args[7]?.();}throw Error(captureError);}},captureCalls:0,
   chrome:{runtime:{async sendMessage(message){messages.push(message);if(message.action==='status')return messages.filter(item=>item.action==='status').length===1?{job:null}:{job:{status:'cancelled',cancelledByUser}};return{ok:true};}}}
  };
  context.globalThis=context;
@@ -59,7 +59,7 @@ async function runBatch(cancelledByUser,changeSlideDuringCapture=false){
  assert.equal(typeof listeners.click,'function','o controle da publicação deve instalar o clique');
  listeners.click({isTrusted:true,preventDefault(){},stopPropagation(){}});
  for(let i=0;i<100&&!notices.some(text=>text.includes('Lote cancelado')||text.includes('Resultado parcial'));i++)await new Promise(resolve=>setImmediate(resolve));
- return {captureCalls:context.captureCalls,messages,notices};
+ return {captureCalls:context.captureCalls,messages,notices,formats};
 }
 
 test('cancelamento do usuário interrompe o lote social antes de outras capturas e do enqueue direto',async()=>{
@@ -110,4 +110,18 @@ test('Facebook localiza post e player através de um shadow root aberto',()=>{
  const proof=context.MediaCollectorSocial.contextForPlayer(video);
  assert.equal(proof.postUrl,postUrl);
  assert.ok(proof.slideIdentity);
+});
+
+test('captura social respeita a preferência de formato e conserva Original como padrão',async()=>{
+ const original=await runBatch(false);
+ assert.deepEqual(original.formats,['original','original']);
+ const quicktime=await runBatch(false,false,{output:'quicktime'});
+ assert.deepEqual(quicktime.formats,['quicktime','quicktime']);
+});
+
+test('cancelamento explícito do cliente interrompe o lote mesmo sem marcador do worker',async()=>{
+ const result=await runBatch(false,false,{captureError:'Download de vídeo cancelado.'});
+ assert.equal(result.captureCalls,1);
+ assert.equal(result.messages.filter(message=>message.action==='enqueue').length,0);
+ assert.match(result.notices.at(-1),/Lote cancelado/);
 });

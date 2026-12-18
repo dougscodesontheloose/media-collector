@@ -39,40 +39,17 @@
   const items=new Map(), sources=new Map(), assetKeys=new Set();
   const info={site:'reddit.com',page:identity(post),...permalink(post)};
   const player=nodes(post,playerSelector);
-  function videoDimensions(url){
-   const videos=player.filter(element=>element.tagName==='VIDEO'&&!element.mediaKeys);
-   const sources=video=>[video.currentSrc,video.src,video.getAttribute('src'),...video.querySelectorAll('source[src]')]
-    .map(raw=>C.absolute(typeof raw==='string'?raw:raw?.src||raw?.getAttribute?.('src'),location.href));
-   const matching=videos.filter(video=>sources(video).includes(url));
-   let video=matching.length===1?matching[0]:null;
-   if(!video){
-    // Reddit MSE players expose a blob URL while the post's confirmed manifest
-    // uses the asset URL. Associate dimensions only when both sides are unique.
-    let manifestAsset='';
-    try{const parsed=new URL(url);if(parsed.hostname==='v.redd.it')manifestAsset=parsed.pathname.split('/')[1]||'';}catch{}
-    if(info.post&&info.postUrl&&videos.length===1&&assetKeys.size===1&&manifestAsset&&assetKeys.has(manifestAsset)&&
-       /^blob:/i.test(String(videos[0].currentSrc||videos[0].src||videos[0].getAttribute('src')||'')))video=videos[0];
-   }
-   const nested=video?[...video.querySelectorAll('source[src]')]:[];
-   const rawSource=video&&(video.currentSrc||video.src||video.getAttribute('src')||nested[0]?.src||nested[0]?.getAttribute('src')||'');
-   let expectedAudio=null;
-   if(video?.audioTracks&&Number.isInteger(video.audioTracks.length))expectedAudio=video.audioTracks.length>0;
-   else if(typeof video?.mozHasAudio==='boolean')expectedAudio=video.mozHasAudio;
-   else if(Number(video?.webkitAudioDecodedByteCount)>0)expectedAudio=true;
-   return {width:Number(video?.videoWidth)||0,height:Number(video?.videoHeight)||0,
-    source:video?(C.absolute(rawSource,location.href)||String(rawSource||'')):'',expectedAudio};
-  }
   function add(raw,kind,format='direct',extra={}){
    const url=C.absolute(raw,location.href);
    if(!url||new URL(url).protocol!=='https:')return;
    const id=C.key(url);
    items.set(id,{id,kind,url,format,...info,available:true,width:0,height:0,...extra});
   }
-  function src(raw,hint='',sourceType=''){
+  function src(raw,hint='',sourceType='',quality={}){
    const url=C.absolute(raw,location.href);
    if(!url)return;
    const u=new URL(url);
-   if(u.protocol!=='https:')return;
+   if(u.protocol!=='https:'||u.username||u.password||u.port)return;
    const path=u.pathname;
    if(u.hostname==='v.redd.it'){
     const key=path.split('/')[1];
@@ -85,7 +62,11 @@
    const format=hint||(/\.mpd$/i.test(path)||/dash\+xml/i.test(sourceType)?'dash':
     /\.m3u8$/i.test(path)||/mpegurl/i.test(sourceType)?'hls':
     /\.(?:mp4|webm)$/i.test(path)||/^video\//i.test(sourceType)||u.searchParams.get('format')==='mp4'?'direct':'');
-   if(format)sources.set(url,{url,format,sourceType});
+   if(format){
+    const height=Number(quality.height)||Number(path.match(/DASH_(\d+)/i)?.[1])||0;
+    const bitrate=Number(quality.bitrate)||0;
+    if(!sources.has(url)||height>sources.get(url).height)sources.set(url,{url,format,sourceType,height,bitrate});
+   }
   }
   function variants(value){
    const pending=[value];
@@ -98,11 +79,18 @@
      if(/^(?:dash[_-]?url|dashManifestUrl)$/i.test(key))src(child,'dash');
      else if(/^(?:hls[_-]?url|hlsManifestUrl)$/i.test(key))src(child,'hls');
      else if(/^(?:url|src|fallback[_-]?url|mp4[_-]?url|gif[_-]?url|download[_-]?url)$/i.test(key)){
-      src(child,'',typeof object.type==='string'?object.type:'');
+      src(child,'',typeof object.type==='string'?object.type:'',object);
      }
     }
    }
   }
+  const frames=nodes(post,'iframe[src]');
+  for(const frame of frames){
+   src(frame.src);
+   const doc=frame.contentDocument;
+   if(doc)player.push(...nodes(doc,playerSelector));
+  }
+  for(const name of ['content-href','data-url','data-video-url'])src(post.getAttribute(name));
   for(const el of player){
    if(el.mediaKeys)throw Error('Este vídeo usa proteção de mídia.');
    src(el.currentSrc||el.getAttribute('src'));
@@ -118,34 +106,70 @@
    const href=C.absolute(link.href,location.href);
    if(!href)continue;
    const u=new URL(href);
+   if(u.username||u.password||u.port)continue;
    if(u.hostname==='v.redd.it')src(href);
    else if(u.hostname==='i.redd.it'&&/\.(?:jpe?g|png|webp|avif|gif)$/i.test(u.pathname)){
-    const poster=player.some(element=>[element.poster,element.getAttribute('poster'),element.getAttribute('data-poster'),
-     ...nodes(element,'img').flatMap(image=>[image.currentSrc,image.src,image.getAttribute('src')])]
-     .some(raw=>C.absolute(raw,location.href)===href));
-    if(!poster)add(href,'image');
+    if(!player.length||/\.gif$/i.test(u.pathname))add(href,'image');
    }
   }
   // A still used as a video poster is distinct from the underlying media.
-  if(!player.length&&!sources.size)for(const image of nodes(post,'img')){
-   const raw=image.currentSrc||image.src;
-   if(!raw)continue;
-   try{
-    const u=new URL(raw,location.href);
-    if(['i.redd.it','preview.redd.it','external-preview.redd.it'].includes(u.hostname)&&
-       /\.(?:jpe?g|png|webp|avif|gif)$/i.test(u.pathname)&&
-       ![...items.values()].some(item=>new URL(item.url).pathname===u.pathname))add(raw,'image');
-   }catch{}
+  if(!frames.length&&!player.length&&!sources.size){
+   // Prefer an explicit original over a resized preview. Keep the first
+   // occurrence's position and never fabricate an unsigned CDN address.
+   const gallery=new Map();
+   for(const item of items.values())gallery.set(new URL(item.url).pathname,item.url);
+   for(const image of nodes(post,'img')){
+    const attr=name=>image.getAttribute?.(name);
+    const candidates=[image.currentSrc,image.src,attr('data-original'),attr('data-src'),
+     ...C.responsiveCandidates(attr('srcset'),location.href),
+     ...C.responsiveCandidates(attr('data-srcset'),location.href)];
+    let path;
+    for(const raw of candidates){
+     const href=C.absolute(raw,location.href);
+     if(!href)continue;
+     const u=new URL(href);
+     if(u.protocol!=='https:'||u.username||u.password||u.port||
+        !['i.redd.it','preview.redd.it','external-preview.redd.it'].includes(u.hostname)||
+        !/\.(?:jpe?g|png|webp|avif|gif)$/i.test(u.pathname))continue;
+     path??=u.pathname;
+     if(path!==u.pathname)continue;
+     const old=gallery.get(path);
+     if(!old||u.hostname==='i.redd.it'&&new URL(old).hostname!=='i.redd.it')gallery.set(path,href);
+    }
+   }
+   for(const href of gallery.values())if(!items.has(C.key(href)))add(href,'image');
   }
-  return {items:[...items.values()],sources,assetKeys,hasPlayer:player.length>0,info,videoDimensions};
+  return {items:[...items.values()],frames,sources,assetKeys,hasPlayer:player.length>0||frames.length>0,info};
+ }
+ async function embeddedVideo(frame,post,current,info){
+  const frameUrl=frame.src;
+  if(!info.post||!/^https:\/\//i.test(frameUrl))return null;
+  const scan=async()=>{
+   const {items=[]}=await chrome.runtime.sendMessage({target:'worker',action:'reddit-embed-scan',frameUrl});
+   if(!current()||frame.src!==frameUrl||!nodes(post,'iframe[src]').includes(frame))throw Error(MediaInline.retry);
+   const candidates=items.filter(item=>item.kind==='video'&&item.available&&item.url&&
+    item.frameUrl===frameUrl&&item.frameId>0&&item.documentId&&item.player&&
+    /^https:\/\//i.test(item.url)&&!/[?&](?:range|bytestart|byteend)=/i.test(item.url));
+   if(new Set(candidates.map(item=>item.player)).size!==1)return null;
+   return candidates.sort((a,b)=>Number(a.format==='direct')-Number(b.format==='direct')||
+    b.width*b.height-a.width*a.height)[0];
+  };
+  const selected=await scan();
+  if(!selected)return null;
+  const confirmed=await MediaInline.confirm({...selected,...info},()=>current()&&frame.src===frameUrl,
+    {manifest:selected.format==='direct'?'':selected.format});
+  const latest=await scan();
+  if(!latest||latest.documentId!==selected.documentId||latest.player!==selected.player||latest.url!==selected.url)
+   throw Error(MediaInline.retry);
+  return confirmed;
  }
  async function download(button,post){
   button.disabled=true;
   try{
    const route=location.href, initial=permalink(post);
-   const current=()=>{const latest=permalink(post);return post.isConnected&&location.href===route&&latest.post===initial.post&&latest.postUrl===initial.postUrl;};
+   const current=()=>post.isConnected&&location.href===route&&permalink(post).post===initial.post;
    const found=collect(post);
-   const items=found.items,videoBindings=[];
+   const items=found.items;
    const originalGif=items.some(item=>/\.gif$/i.test(new URL(item.url).pathname));
    if(!originalGif&&found.assetKeys.size===1){
     const {items:observations=[]}=await chrome.runtime.sendMessage({target:'worker',action:'detected'});
@@ -160,38 +184,34 @@
    }
    let sourceError;
    if(!originalGif&&found.sources.size){
-    const candidates=[...found.sources.values()].sort((a,b)=>Number(a.format==='direct')-Number(b.format==='direct'));
+    const rank={dash:3,hls:2,direct:1};
+    const candidates=[...found.sources.values()].sort((a,b)=>rank[b.format]-rank[a.format]||
+      (b.height||0)-(a.height||0)||(b.bitrate||0)-(a.bitrate||0));
     for(const candidate of candidates){
      const {url,format,observed,sourceType}=candidate;
      try{
-      const threshold=await chrome.runtime.sendMessage({target:'worker',action:'video-threshold-get'});
-      if(!Number.isInteger(threshold?.videoMinimum))throw Error('Não foi possível verificar o limite global dos vídeos. Tente novamente pela lateral.');
-      const minimum=threshold.videoMinimum;
-      const dimensions=found.videoDimensions(url);
-      if(!dimensions.source||!Number.isFinite(dimensions.width)||dimensions.width<=0||!Number.isFinite(dimensions.height)||dimensions.height<=0)
-       throw Error('Dimensões do vídeo indisponíveis; o limite global não pode ser validado.');
-      if(dimensions.width<=minimum||dimensions.height<=minimum)
-       throw Error(`Vídeo com ${dimensions.width} × ${dimensions.height} px abaixo do limite global de ${minimum} × ${minimum} px.`);
-      const stillBound=()=>{
-       if(!current())return false;
-       const latest=collect(post),currentDimensions=latest.videoDimensions(url);
-       const samePlayer=currentDimensions.source===dimensions.source&&currentDimensions.width===dimensions.width&&currentDimensions.height===dimensions.height;
-       return samePlayer&&(observed
-        ? latest.assetKeys.size===1&&latest.assetKeys.has(new URL(url).pathname.split('/')[1])
-        : latest.sources.has(url));
-      };
       const confirmed=await MediaInline.confirm({id:C.key(url),kind:'video',url,format,
-       ...found.info,available:true,width:dimensions.width,height:dimensions.height,expectedAudio:dimensions.expectedAudio},stillBound,
-      {observed,manifest:format==='direct'?'':format,sourceType});
-      items.push(confirmed);videoBindings.push(stillBound);sourceError=null;break;
+       ...found.info,available:true,width:0,height:0},()=>{
+       if(!current())return false;
+       const latest=collect(post);
+       return observed
+        ? latest.assetKeys.size===1&&latest.assetKeys.has(new URL(url).pathname.split('/')[1])
+        : latest.sources.has(url);
+      },{observed,manifest:format==='direct'?'':format,sourceType});
+      if(!current())throw Error(MediaInline.retry);
+      items.push(confirmed);sourceError=null;break;
      }catch(error){sourceError=error;}
     }
-    if(sourceError&&!items.length)throw sourceError;
    }
+   if(!originalGif&&!items.some(item=>item.kind==='video')&&found.frames.length===1){
+    const video=await embeddedVideo(found.frames[0],post,current,found.info);
+    if(video){items.push(video);sourceError=null;}
+   }
+   if(sourceError&&!items.length)throw sourceError;
    if(!items.length)throw Error(found.hasPlayer ?
     'Fonte do vídeo indisponível. Abra a publicação ou inicie a reprodução e tente novamente.' :
     'Nenhuma mídia carregada nesta publicação.');
-   if(!current()||!videoBindings.every(validate=>validate()))throw Error(MediaInline.retry);
+   if(!current())throw Error(MediaInline.retry);
    if(items.length>1)for(const [index,item] of items.entries())item.mediaPosition=index+1;
    const response=await chrome.runtime.sendMessage({target:'worker',action:'enqueue',items,skip:false});
    if(response?.error)throw Error(response.error);

@@ -16,7 +16,7 @@
   const path=location.pathname,source=video.currentSrc||video.src;
   // Keep observing the clicked player while the site supplies its remaining segments.
   const duration=Number.isFinite(video.duration)?video.duration:0;
-  const deadline=Date.now()+Math.min(120000,Math.max(20000,(duration-(video.currentTime||0)+8)*1000));
+  const deadline=Date.now()+Math.min(1800000,Math.max(20000,(duration*1.15+15)*1000));
   let waiting=false;
   for(;;){
    if(stopped())throw Error('Coleta interrompida pelo usuário.');
@@ -29,16 +29,8 @@
    }
   }
  }
- async function download(video,info,outputFormat='mp4',waitForCompletion=false,stopped=()=>false,onWait,onProcessing,ensureCurrent){
-  const snap=await waitForSnapshot(video,stopped,onWait,ensureCurrent);
-  const dimensions={width:Number(video.videoWidth),height:Number(video.videoHeight)};
-  const threshold=await chrome.runtime.sendMessage({target:'worker',action:'video-threshold-get'});
-  const minimum=Number.isInteger(threshold?.videoMinimum)?threshold.videoMinimum:500;
-  if(!Number.isFinite(dimensions.width)||dimensions.width<=0||!Number.isFinite(dimensions.height)||dimensions.height<=0)
-   throw Error('Dimensões do vídeo não verificadas. Reabra o player e tente novamente.');
-  if(dimensions.width<=minimum||dimensions.height<=minimum)
-   throw Error(`Vídeo com ${dimensions.width} × ${dimensions.height} px abaixo do limite global de ${minimum} × ${minimum} px.`);
-  const reply=await chrome.runtime.sendMessage({target:'worker',action:'mse-prepare',item:{...info,...dimensions,expectedAudio:snap.expectedAudio},outputFormat,duration:snap.duration,tracks:snap.tracks.map(t=>t.mime)});
+ async function download(video,info,outputFormat='original',waitForCompletion=false,stopped=()=>false,onWait,onProcessing,ensureCurrent,readySnapshot){
+  const snap=readySnapshot||await waitForSnapshot(video,stopped,onWait,ensureCurrent);const reply=await chrome.runtime.sendMessage({target:'worker',action:'mse-prepare',item:{...info,expectedAudio:snap.expectedAudio},outputFormat,duration:snap.duration,tracks:snap.tracks.map(t=>t.mime)});
   if(reply?.error)throw Error(reply.error);if(reply?.skipped)return {ok:true,skipped:true};const token=reply.token;
   try{
    for(let track=0;track<snap.tracks.length;track++)for(const chunk of snap.tracks[track].chunks)for(let offset=0;offset<chunk.length;offset+=262144){if(stopped())throw Error('Coleta interrompida pelo usuário.');ensureCurrent?.();if(!video.isConnected||(video.currentSrc||video.src)!==snap.blob||location.pathname!==snap.pathname)throw Error('O Story ou post mudou durante a captura.');const r=await chrome.runtime.sendMessage({target:'processor',action:'mse-append',token,track,data:encode(chunk.subarray(offset,offset+262144))});if(r?.error)throw Error(r.error);}

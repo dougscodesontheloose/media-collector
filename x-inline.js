@@ -34,9 +34,11 @@
  }
  function postInfo(article) {
   const ownLinks = owned(article,'a[href*="/status/"]');
-  const candidates = [ownLinks.find(link => link.querySelector('time'))?.href,
-   ...ownLinks.map(link => link.href)];
-  if (document.querySelectorAll('article').length === 1) candidates.push(location.href);
+  const candidates = [ownLinks.find(link => link.querySelector('time'))?.href];
+  const routeId=/^\/(?:[A-Za-z0-9_]+|i\/web)\/status\/(\d+)(?:\/|$)/.exec(location.pathname||'')?.[1];
+  if (document.querySelectorAll('article').length===1&&(!ownLinks.length||
+    (routeId&&ownLinks.some(link=>link.href?.split('/status/')[1]?.split(/[/?#]/)[0]===routeId)))) candidates.push(location.href);
+  candidates.push(...ownLinks.map(link=>link.href));
   for (const href of candidates) {
    if (!href) continue;
    const url = new URL(href, location.origin);
@@ -48,16 +50,27 @@
   }
   return {page:'',post:'',postUrl:''};
  }
+ // Some galleries only provide numbered anchors, with no tweetPhoto marker.
+ function numberedPhotos(article,post){
+  const result=new Map();
+  if(!post)return result;
+  for(const img of owned(article,'a[href*="/photo/"] img')){
+   try{
+    const anchor=new URL(img.closest('a[href*="/photo/"]').href,location.origin);
+    const match=/^\/(?:[A-Za-z0-9_]+|i\/web)\/status\/(\d+)\/photo\/([1-9]\d*)\/?$/.exec(anchor.pathname);
+    const file=new URL(img.currentSrc||img.src);
+    if(anchor.origin!==location.origin||match?.[1]!==post||file.origin!=='https://pbs.twimg.com'||
+       file.username||file.password||!file.pathname.startsWith('/media/'))continue;
+    const position=Number(match[2]);
+    if(Number.isSafeInteger(position))result.set(img,position);
+   }catch{continue;}
+  }
+  return result;
+ }
  function item(info, kind, url, format='direct') {
   url = adapter.transform(url);
   return {id:info.post ? 'x:' + info.post + ':' + C.key(url) : C.key(url), kind, url,
    format, width:0, height:0, site:'x.com', ...info, available:true};
- }
- function audioPresence(video){
-  if(video?.audioTracks&&Number.isInteger(video.audioTracks.length))return video.audioTracks.length>0;
-  if(typeof video?.mozHasAudio==='boolean')return video.mozHasAudio;
-  if(Number(video?.webkitAudioDecodedByteCount)>0)return true;
-  return null;
  }
  function sourceOf(video) {
   if (!video) return null;
@@ -75,13 +88,6 @@
  }
  function checkProtection(video) {
   if (video?.mediaKeys) throw Error('Este vídeo usa proteção e não pode ser processado.');
- }
- async function verifyVideoDimensions(width,height){
-  const result=await chrome.runtime.sendMessage({target:'worker',action:'video-threshold-get'});
-  const minimum=result?.videoMinimum;
-  if(!Number.isInteger(minimum)||minimum<0)throw Error('Não foi possível verificar o limite global dos vídeos.');
-  if(width<=minimum||height<=minimum)
-   throw Error(`O vídeo tem ${width} × ${height} px e não supera o limite global de ${minimum} × ${minimum} px.`);
  }
  function assetKey(raw, poster) {
   try {
@@ -169,7 +175,7 @@
   if(visiblePosters.length&&!visiblePosters.includes(media.poster))return null;
   return {tweetId:media.tweetId,url,format,poster:media.poster,duration:Number.isFinite(media.duration)&&media.duration>0?media.duration:null,
    expectedBytes:Number.isSafeInteger(media.expectedBytes)&&media.expectedBytes>0?media.expectedBytes:undefined,
-   expectedAudio:media.expectedAudio===true?true:media.expectedAudio===false?false:null};
+   expectedAudio:media.expectedAudio===false?false:null};
  }
  function bridgeBindingCurrent(media,info,route,article,player,allVideos,posterVideo,initialPosters){
   if(!article.isConnected||location.href!==route||postInfo(article).postUrl!==info.postUrl||media?.tweetId!==info.post)return false;
@@ -227,7 +233,9 @@
    const bridgeMedia = await resolveBridgeMedia(info.post, bridgePosters, article);
    const hasVideo = Boolean(bridgeMedia || player !== article || videos.length || playButton || posterUrls.some(knownPoster));
 
-   const photos = owned(article,photoSelector).filter(img => {
+   const numbered=numberedPhotos(article,info.post);
+   const photos = [...new Set([...numbered.keys(),...owned(article,photoSelector)])].filter(img => {
+    if(img.closest('a[href*="/photo/"]')&&!numbered.has(img))return false;
     const source=img.currentSrc||img.src;
     if(img.closest(playerSelector)||knownPoster(source)||posterUrls.some((url,index)=>index===0&&url&&url===source))return false;
     if(!hasVideo)return true;
@@ -237,9 +245,11 @@
     }catch{return false;}
    });
 
+   photos.sort((a,b)=>(numbered.get(a)??Infinity)-(numbered.get(b)??Infinity));
    for(const [index,img] of photos.entries()){
-    const url=C.bestSource(img.currentSrc||img.src,img.getAttribute('srcset'),document.baseURI);
-    if(url)items.push(item({...info,mediaPosition:photos.length>1?index+1:undefined},'image',url));
+    // Keep the validated asset. The adapter requests its original size.
+    const url=numbered.has(img)?(img.currentSrc||img.src):C.bestSource(img.currentSrc||img.src,img.getAttribute('srcset'),document.baseURI);
+    if(url)items.push(item({...info,mediaPosition:numbered.get(img)??(photos.length>1?index+1:undefined)},'image',url));
    }
 
    let savedVideo = false;
@@ -250,20 +260,13 @@
       const stillCurrent=()=>bridgeBindingCurrent(bridgeMedia,info,route,article,player,allVideos,videos[0]||null,posterUrls);
       if(!stillCurrent())throw Error(MediaInline.retry);
       checkProtection(video);
-      const width=Number(video?.videoWidth)||0,height=Number(video?.videoHeight)||0;
-      if(!video||!width||!height)throw Error('Não foi possível confirmar as dimensões do player deste vídeo.');
-      await verifyVideoDimensions(width,height);
-      const playerSource=video.currentSrc||video.src||'';
-      const playerSizeCurrent=()=>video.isConnected&&video.videoWidth===width&&video.videoHeight===height&&
-       (video.currentSrc||video.src||'')===playerSource;
       const duration=bridgeMedia.duration||playerDuration(video);
       const selected={...item(info,'video',bridgeMedia.url,bridgeMedia.format),
-       width,height,duration,expectedBytes:bridgeMedia.expectedBytes,
-       expectedAudio:bridgeMedia.expectedAudio===true?true:bridgeMedia.expectedAudio===false?false:audioPresence(video)};
-      const confirmed=await MediaInline.confirm(selected,()=>stillCurrent()&&playerSizeCurrent()&&!video?.mediaKeys,{
+       duration,expectedBytes:bridgeMedia.expectedBytes,expectedAudio:bridgeMedia.expectedAudio};
+      const confirmed=await MediaInline.confirm(selected,()=>stillCurrent()&&!video?.mediaKeys,{
        sourceType:selected.format==='direct'?'video/mp4':''
       });
-      if(!stillCurrent()||!playerSizeCurrent()||confirmed?.url!==selected.url)throw Error(MediaInline.retry);
+      if(!stillCurrent()||confirmed?.url!==selected.url)throw Error(MediaInline.retry);
       items.push(confirmed);
      } else {
       let source = sourceOf(video) || await matchingSource(video,player,article);
@@ -276,38 +279,20 @@
       checkProtection(video);
       if(source){
        const selected={...source,duration:playerDuration(video)};
-       const dimensions=directVariantDimensions(selected.url)||{};
-       const playerWidth=Number(video?.videoWidth)||0,playerHeight=Number(video?.videoHeight)||0;
-       const playerHasDimensions=playerWidth>0&&playerHeight>0;
-       const width=playerHasDimensions?playerWidth:dimensions.width||0;
-       const height=playerHasDimensions?playerHeight:dimensions.height||0;
-       if(!width||!height)throw Error('Não foi possível confirmar as dimensões do vídeo deste post.');
-       await verifyVideoDimensions(width,height);
-       const playerSource=video?.currentSrc||video?.src||'';
-       const dimensionsStillCurrent=()=>{
-        if(video&&(!video.isConnected||video.closest('article')!==article||
-         (video.currentSrc||video.src||'')!==playerSource))return false;
-        const liveWidth=Number(video?.videoWidth)||0,liveHeight=Number(video?.videoHeight)||0;
-        if(playerHasDimensions)return liveWidth===width&&liveHeight===height;
-        if(liveWidth>0||liveHeight>0)return liveWidth===width&&liveHeight===height;
-        return Number(dimensions.width)===width&&Number(dimensions.height)===height;
-       };
-       const itemCurrent=()=>current()&&dimensionsStillCurrent()&&
-        (selected.observed||sourceOf(video)?.url===selected.url);
        const confirmed=await MediaInline.confirm({...item(info,'video',selected.url,selected.format),
-        width,height,duration:selected.duration,expectedBytes:selected.expectedBytes,expectedAudio:audioPresence(video)},itemCurrent,{
+        duration:selected.duration,expectedBytes:selected.expectedBytes},()=>
+        current()&&(!video||video.isConnected&&video.closest('article')===article)&&
+        (selected.observed||sourceOf(video)?.url===selected.url),{
          observed:selected.observed,sourceType:selected.sourceType
         });
-       if(!itemCurrent()||confirmed?.url!==selected.url)throw Error(MediaInline.retry);
        if(selected.observed&&(await matchingSource(video,player,article))?.url!==selected.url){
         throw Error(MediaInline.retry);
        }
-       if(!itemCurrent())throw Error(MediaInline.retry);
        items.push(confirmed);
       } else {
        if(!video)throw Error('Ainda não há uma fonte de vídeo confirmada para este post. Reabra a publicação e tente novamente.');
        if (!info.postUrl) throw Error('O link deste post não foi identificado.');
-       await MediaCapture.download(video,{...info,site:'x.com'},'mp4',true,()=>false,
+       await MediaCapture.download(video,{...info,site:'x.com'},await MediaInline.preferredOutput?.()||'mp4',true,()=>false,
         () => notice('Aguardando os trechos deste vídeo…'), () => notice('Processando vídeo no navegador…'),()=>{
          if(!current()||!video.isConnected||video.closest('article')!==article)throw Error(MediaInline.retry);
         });
@@ -343,6 +328,7 @@
  function scan() {
   for (const article of document.querySelectorAll('article')) {
    const media=owned(article,playerSelector+',video,'+photoSelector);
+   if(!media.length)media.push(...numberedPhotos(article,postInfo(article).post).keys());
    const group=owned(article,'[role="group"]').find(el=>!el.closest(playerSelector)&&!insideMediaBounds(el,media));
    const first=media[0];
    const host=first&&(group||first.closest(playerSelector)||first.parentElement);

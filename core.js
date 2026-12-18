@@ -43,6 +43,17 @@
       'image/vnd.microsoft.icon':'ico','image/tiff':'tiff','image/jxl':'jxl'
     })[String(mime||'').split(';')[0].toLowerCase()];
   }
+  function responseExtension(mime) {
+    const type = String(mime || '').split(';')[0].trim().toLowerCase();
+    return imageExtension(type) || ({
+      'video/mp4':'mp4', 'video/x-m4v':'m4v', 'video/webm':'webm',
+      'video/quicktime':'mov', 'video/ogg':'ogv', 'video/x-matroska':'mkv',
+      'audio/mpeg':'mp3', 'audio/mp3':'mp3', 'audio/mp4':'m4a',
+      'audio/aac':'aac', 'audio/wav':'wav', 'audio/x-wav':'wav',
+      'audio/ogg':'ogg', 'audio/opus':'opus', 'audio/flac':'flac',
+      'audio/webm':'webm'
+    })[type];
+  }
   function key(url) { try { const u = new URL(url); u.hash = ''; return u.href; } catch { return String(url); } }
   function clean(value, fallback = 'pagina') {
     const s = String(value || '').normalize('NFKC').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').replace(/\s+/g,' ').trim().replace(/^\.+|\.+$/g, '').slice(0, 70);
@@ -50,6 +61,8 @@
   }
   function extension(item) {
     if (item.forceExtension) return item.forceExtension;
+    const sourceExt = String(item.sourceFilename || '').match(/\.([a-zA-Z0-9]{2,5})$/)?.[1];
+    if (sourceExt && /^(jpe?g|png|gif|webp|avif|mp4|m4v|webm|mov|ogv|mkv|mp3|m4a|aac|wav|wave|ogg|oga|opus|flac|aiff?|wma)$/i.test(sourceExt)) return sourceExt.toLowerCase();
     try {
       const u = new URL(item.url);
       const m = u.pathname.match(/\.([a-zA-Z0-9]{2,5})$/);
@@ -97,6 +110,21 @@
     return (hash >>> 0).toString(16).padStart(8, '0');
   }
   function basename(item) {
+    const ext = filenamePart(extension(item), 'jpg', 6).toLowerCase();
+    // Only use URL paths that actually carry a media filename. Endpoints and
+    // playlists are not meaningful names for the resulting media.
+    let original = item.sourceFilename || '';
+    if (!original) {
+      try { original = decodeURIComponent(new URL(item.url).pathname.split('/').pop()); } catch {}
+    }
+    const match = String(original).match(/^(.+)\.([A-Za-z0-9]{2,5})$/);
+    if (match && /^(jpe?g|png|gif|webp|avif|mp4|m4v|webm|mov|ogv|mkv|mp3|m4a|aac|wav|wave|ogg|oga|opus|flac|aiff?|wma)$/i.test(match[2])) {
+      // Preserve the original spelling and spacing, changing only characters
+      // that cannot safely be used as a single filename on supported systems.
+      let base = match[1].replace(/[\\/:*?"<>|\x00-\x1f\x7f]/g, '_').replace(/^\.+|[. ]+$/g, '');
+      while (base && new TextEncoder().encode(`${base}.${ext}`).length > 240) base = Array.from(base).slice(0, -1).join('');
+      if (base) return `${base}.${ext}`;
+    }
     const site = sourceFolder(item.site);
     const domain = String(item.site || '').toLowerCase().replace(/^www\./, '');
     const host = filenamePart(domain, 'pagina', 38);
@@ -104,27 +132,29 @@
     const owner = site === 'Web geral' ? host : filenamePart(profile, host, 38);
     const identity = /^[A-Za-z0-9_-]{1,40}$/.test(item.post || '') ? item.post : resourceId(item);
     const position = Number.isSafeInteger(item.mediaPosition) && item.mediaPosition > 0 && item.mediaPosition <= 99999 ? '-' + item.mediaPosition : '';
-    const ext = filenamePart(extension(item), 'jpg', 6).toLowerCase();
     const kind = item.kind === 'image' ? (ext === 'gif' ? 'gif' : 'foto') : item.kind === 'audio' ? 'audio' : 'video';
     return `${owner}-${kind}-${identity}${position}.${ext}`;
   }
   function filename(item) {
     return `Media Collector/${sourceFolder(item.site)}/${basename(item)}`;
   }
+  function responseFilename(item, fallback, suppliedName, mime, processed) {
+    if (processed) return fallback;
+    const actualExtension = responseExtension(mime);
+    if (!suppliedName && !actualExtension) return fallback;
+    return filename({...item, sourceFilename: suppliedName || item.sourceFilename,
+      forceExtension: actualExtension || undefined});
+  }
   function visible(item, filter) {
     if (filter.kind && filter.kind !== 'all' && item.kind !== filter.kind) return false;
+    if (item.kind !== 'image') return true;
     if ((filter.minWidth || filter.minHeight) && (!item.width || !item.height)) return false;
     return item.width >= (Number(filter.minWidth) || 0) && item.height >= (Number(filter.minHeight) || 0);
   }
-  function webEligible(item, imageMin = 500, videoMin = 500) {
-    if (item.kind === 'audio') return true;
-    const minimum = item.kind === 'image' ? imageMin : videoMin;
-    if (item.kind === 'image') return Number(item.width) >= minimum && Number(item.height) >= minimum;
-    return item.kind === 'video' && Number(item.width) > videoMin && Number(item.height) > videoMin;
-  }
-  function normalizeVideoMinimum(value) {
-    const n = Number(value);
-    return Number.isFinite(n) ? Math.min(1000, Math.max(0, Math.floor(n / 100) * 100)) : 500;
+  function webEligible(item, imageMin = 0) {
+    if (item.kind === 'audio' || item.kind === 'video') return true;
+    return item.kind === 'image' && (!imageMin ||
+      (Number(item.width) >= imageMin && Number(item.height) >= imageMin));
   }
   function isYouTubePreview(pageHost, source, context = '') {
     let mediaHost = '';
@@ -136,6 +166,15 @@
     const onYouTube = /(^|\.)youtube\.com$/i.test(String(pageHost || '').toLowerCase());
     return videoLink || (playerCard && onYouTube);
   }
-  root.MediaCore = {absolute, candidates, bestSource, responsiveCandidates, imageExtension, key, clean, extension, sourceFolder, basename, filename, visible, webEligible, normalizeVideoMinimum, isYouTubePreview};
+  function preferredQuality(options, preference) {
+    if (!options.length) return null;
+    const limit = Number(preference);
+    const known = options.filter(option => Number(option.height) > 0);
+    if (!known.length) return options[0];
+    if (!Number.isFinite(limit) || limit <= 0) return [...known].sort((a,b) => Number(b.height)-Number(a.height))[0];
+    const within = known.filter(option => Number(option.height) <= limit);
+    return [...(within.length ? within : known)].sort((a,b) => within.length ? Number(b.height)-Number(a.height) : Number(a.height)-Number(b.height))[0];
+  }
+  root.MediaCore = {absolute, candidates, bestSource, responsiveCandidates, imageExtension, responseExtension, responseFilename, key, clean, extension, sourceFolder, basename, filename, visible, webEligible, isYouTubePreview, preferredQuality};
   if (typeof module !== 'undefined') module.exports = root.MediaCore;
 })(globalThis);

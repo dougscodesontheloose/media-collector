@@ -53,7 +53,7 @@
        url.username || url.password || url.port ||
        [...url.searchParams.keys()].some(key => /^(?:range|bytestart|byteend)$/i.test(key))) return null;
    if (isXAudioTrackEndpoint(url.href)) return null;
-   const mime = String(raw.content_type || '').toLowerCase();
+   const mime = String(raw.content_type || '').split(';',1)[0].trim().toLowerCase();
    const format = mime === 'video/mp4' && /\.mp4$/i.test(url.pathname) ? 'direct' :
     /mpegurl/.test(mime) && /\.m3u8$/i.test(url.pathname) ? 'hls' : null;
    if(format==='direct'&&isXMsePartEndpoint(url.href,raw.expectedBytes,raw.expectedDuration))return null;

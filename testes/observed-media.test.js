@@ -80,3 +80,32 @@ test('não oferece fontes de player explicitamente marcado como protegido',()=>{
   association:'player',available:false,kind:'video',reason:'Player com proteção de mídia.'};
  assert.equal(ObservedMedia.candidates([source],[protectedPlayer],'news.example').length,0);
 });
+
+test('a resposta do player distingue prévias e erros de conteúdo ainda não verificado',()=>{
+ for(const status of [200,206]){
+  assert.match(ObservedMedia.playerIssue({status,mime:'IMAGE/PNG; charset=utf-8'}),/prévia/);
+  for(const mime of ['text/html','application/json'])assert.ok(ObservedMedia.playerIssue({status,mime}));
+  for(const mime of ['video/mp4','audio/mpeg','application/octet-stream','application/vnd.apple.mpegurl','application/dash+xml',''])assert.equal(ObservedMedia.playerIssue({status,mime}),'');
+ }
+ for(const status of [401,403,404,410])assert.ok(ObservedMedia.playerIssue({status}));
+ assert.equal(ObservedMedia.playerIssue({status:302,mime:'text/html'}),'');
+ assert.equal(ObservedMedia.playerIssue({}),'');
+});
+
+test('descarta respostas de rota anterior, documento substituído, quadro ausente e player protegido',()=>{
+ const doc={frameId:0,documentId:'doc-a',frameUrl:'https://news.example/story#player'};
+ const records=[response(),response({page:'https://news.example/old'}),response({frameId:2}),response({documentId:'doc-old'})];
+ assert.deepEqual(ObservedMedia.filterActive(records,[doc]),[records[0]]);
+ assert.equal(ObservedMedia.filterActive(records,[{...doc,protected:true}]).length,0);
+ assert.equal(ObservedMedia.filterActive(records,[]).length,0);
+});
+
+test('player temporário exige declaração inequívoca no mesmo documento e quadro',()=>{
+ const record=response();
+ const p={kind:'video',association:'player',player:'a',frameId:0,documentId:'doc-a',declaredSource:record.url};
+ const match=players=>ObservedMedia.candidates([record],players,'news.example')[0];
+ assert.equal(match([p]).declaredBy,'a');
+ assert.equal(match([p]).association,'observed-candidate');
+ for(const players of [[p,{...p,player:'b'}],[{...p,frameId:1}],[{...p,protected:true}],[{...p,documentId:'old'}],[{...p,declaredSource:null}]])
+  assert.equal(match(players).declaredBy,undefined);
+});

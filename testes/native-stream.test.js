@@ -13,3 +13,10 @@ test('fonte que para de enviar fragmentos é interrompida e não finaliza',async
  globalThis.setTimeout=(fn,ms,...args)=>original(fn,ms===15000?1:ms,...args);
  try{const response={status:200,headers:new Headers({'content-type':'video/mp4'}),body:{getReader(){return {read:()=>new Promise(()=>{}),cancel:async()=>{cancelled=true}}}}};await assert.rejects(transfer(p,response,config),/parou de enviar/);assert(cancelled);assert(p.messages.some(m=>m.action==='stream-cancel'));assert(!p.messages.some(m=>m.action==='stream-finish'));}finally{globalThis.setTimeout=original;}
 });
+test('206 só confirma o arquivo inteiro, incluindo o último byte',async()=>{
+ const response=data=>new Response(data,{status:206,headers:{'content-type':'video/mp4','content-range':'bytes 0-2/3'}});
+ const p=port();
+ await transfer(p,response('abc'),config);
+ assert.equal(p.messages.at(-1).expectedBytes,3);
+ await assert.rejects(transfer(port(),response('ab'),config),/incompleta/);
+});
