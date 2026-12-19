@@ -231,7 +231,7 @@ O código original do Media Collector é oferecido sob MIT; consulte [`LICENSE`]
 | `@xmldom/xmldom` | 0.8.15 | MIT |
 | Transitive e build (`@babel/runtime`, `@videojs/vhs-utils`, `global`, `dom-walk`, `min-document`, `process`, `esbuild`) | Consulte `package-lock.json` e `LICENCAS/LEIA-ME.txt` | MIT |
 
-O wrapper `@ffmpeg/ffmpeg` está sob MIT, mas o núcleo WebAssembly segue a licença do FFmpeg e das bibliotecas compiladas nele. Portanto, o repositório **não** declara que todos os componentes incorporados são exclusivamente MIT. Consulte os termos de cada dependência antes de redistribuir uma build combinada. Veja também a [documentação oficial de licenças do ffmpeg.wasm](https://github.com/ffmpegwasm/ffmpeg.wasm/blob/main/apps/website/docs/faq.md).
+O wrapper `@ffmpeg/ffmpeg` está sob MIT, mas o núcleo WebAssembly segue a licença do FFmpeg e das bibliotecas compiladas nele. Portanto, o repositório **não** declara que todos os componentes incorporados são exclusivamente MIT. Consulte os termos de cada dependência antes de redistribuir uma build combinada. **A MIT cobre o código original do projeto, mas não substitui as obrigações da GPL aplicáveis ao núcleo WebAssembly ou a uma distribuição combinada.** Antes de publicar pacotes ou builds, avalie a forma concreta de integração e distribuição, os avisos de copyright, a disponibilização de código-fonte correspondente e as demais exigências das licenças efetivamente utilizadas. A presença de avisos em `LICENCAS/` não comprova, isoladamente, conformidade integral. Veja também a [documentação oficial de licenças do ffmpeg.wasm](https://github.com/ffmpegwasm/ffmpeg.wasm/blob/main/apps/website/docs/faq.md).
 
 ## Segurança
 
