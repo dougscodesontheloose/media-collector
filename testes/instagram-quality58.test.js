@@ -39,17 +39,26 @@ test('Reel usa snapshot completo de maior resolução e conserva MP4 se incomple
  const direct={width:720,height:1280};
  const snapshot={blob:el.currentSrc};
  let selected;
- const context={document:{querySelectorAll:()=>[]},chrome:{storage:{local:{get:async()=>({})}}},MediaInline:{},MediaCapture:{snapshot:async()=>snapshot,download:async(...args)=>{selected=args.at(-1);}}};
+ const context={document:{querySelectorAll:()=>[]},chrome:{storage:{local:{get:async()=>({})}}},MediaInline:{},MediaCapture:{waitForSnapshot:async()=>snapshot,download:async(...args)=>{selected=args.at(-1);assert.equal(args[1].expectedCaptureWidth,1080);assert.equal(args[1].expectedCaptureHeight,1920);}}};
  vm.runInNewContext(code.slice(0,code.indexOf(' async function currentMedia('))+'toast=()=>{};globalThis.pick=preferReelCapture;})();',context);
  assert.equal(await context.pick(el,direct,{},()=>true),true);
  assert.equal(selected,snapshot);
- context.MediaCapture.snapshot=async()=>{throw Error('incompleto');};
+ context.MediaCapture.waitForSnapshot=async()=>{throw Error('incompleto');};
  let reason;
  assert.equal(await context.pick(el,direct,{},()=>true,value=>{reason=value;}),false);
  assert.equal(reason,'incompleto');
+ context.MediaCapture.waitForSnapshot=async()=>{throw Error('Este vídeo usa proteção e não pode ser processado.');};
+ await assert.rejects(context.pick(el,direct,{},()=>true),/proteção/);
+ context.MediaCapture.waitForSnapshot=async(_video,_stopped,onWait,validate)=>{onWait();validate();return snapshot;};
+ assert.equal(await context.pick(el,direct,{},()=>true),true);
+ context.MediaCapture.download=async()=>{throw Error('A resolução do Reel capturado não corresponde à resolução identificada no player.');};
+ assert.equal(await context.pick(el,direct,{},()=>true,value=>{reason=value;}),false);
+ assert.match(reason,/resolução/);
+ context.MediaCapture.download=async()=>{throw Error('Destino indisponível');};
+ await assert.rejects(context.pick(el,direct,{},()=>true),/Destino indisponível/);
  selected=null;
  context.chrome.storage.local.get=async()=>({preferredVideoQuality:'720'});
- context.MediaCapture.snapshot=async()=>snapshot;
+ context.MediaCapture.waitForSnapshot=async()=>snapshot;
  assert.equal(await context.pick(el,direct,{},()=>true),false);
  assert.equal(selected,null);
  context.chrome.storage.local.get=async()=>({});
@@ -83,4 +92,18 @@ test('consulta o permalink autorizado quando a página não contém a lista comp
  assert.equal((await context.complete({post:'A'},{},()=>true)).get('A').length,2);
  assert.equal((await context.complete({post:'A'},{},()=>false)).has('A'),false);
  assert.equal(calls,2);
+});
+
+test('Reel escolhe uma única fonte DASH de qualidade superior com alternativa MP4 identificável',()=>{
+ const direct={id:'reel-direct',kind:'video',url:url('direct.mp4'),width:720,height:1280};
+ const hd={width:1080,height:1920,tracks:[{url:url('hd.mp4'),kind:'video'},{url:url('audio.mp4'),kind:'audio'}],expectedAudio:true,duration:10};
+ const context={document:{querySelectorAll:()=>[]},MediaCore:{instagramDashManifest:(_xml,quality)=>quality==='720'?{...hd,width:720,height:1280}:hd}};
+ vm.runInNewContext(code.slice(0,code.indexOf(' async function currentMedia('))+'globalThis.pick=reelDashCandidate;})();',context);
+ const item=context.pick(direct,'<MPD/>','max');
+ assert.equal(item.format,'instagram-dash');assert.equal(item.url,url('hd.mp4'));
+ assert.equal(item.fallbackUrl,direct.url);assert.equal(item.fallbackId,direct.id);
+ assert.equal(item.fallbackWidth,720);assert.equal(item.width,1080);
+ assert.equal(item.id,'reel-direct:dash:1080x1920');
+ assert.equal(context.pick(direct,'<MPD/>','720'),null);
+ assert.throws(()=>context.pick(direct,'<ContentProtection/>','max'),/proteção/);
 });

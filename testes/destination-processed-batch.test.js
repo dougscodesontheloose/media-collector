@@ -254,3 +254,78 @@ test('falha do auxiliar após processar HLS pausa o lote sem trocar o destino ne
     'a falha do auxiliar não inicia download do navegador nem diálogo por arquivo');
   assert.equal(h.nativeMessages.filter(message => message.action === 'stream-start').length, 0);
 });
+
+const reelSender = {url: 'https://www.instagram.com/reel/SYNTHETIC/', tab: {id: 123}, frameId: 0};
+const reelItem = {
+  id: 'synthetic-hd', url: 'https://synthetic.cdninstagram.com/hd.mp4',
+  fallbackId: 'synthetic-sd', fallbackUrl: 'https://synthetic.cdninstagram.com/sd.mp4',
+  kind: 'video', available: true, format: 'instagram-dash', site: 'instagram.com',
+  post: 'SYNTHETIC', postUrl: reelSender.url,
+  width: 1080, height: 1920, fallbackWidth: 720, fallbackHeight: 1280,
+  expectedCaptureWidth: 1080, expectedCaptureHeight: 1920, duration: 48, expectedAudio: true,
+  instagramDashTracks: [
+    {kind: 'video', url: 'https://synthetic.cdninstagram.com/hd.mp4'},
+    {kind: 'audio', url: 'https://synthetic.cdninstagram.com/audio.mp4'}
+  ]
+};
+
+test('DASH de Reel: os dois caminhos de entrada rejeitam outro post e painel sem Reel confirmado', async () => {
+  const h = harness();
+  for (const action of ['download', 'enqueue']) {
+    const wrongPost = await h.request(action, {items: [reelItem]},
+      {...reelSender, url: 'https://www.instagram.com/reel/OTHER/'});
+    assert.match(wrongPost.error, /desvinculada/i);
+    const wrongOrigin = await h.request(action, {items: [reelItem]},
+      {...reelSender, url: 'https://invalid.test/reel/SYNTHETIC/'});
+    assert.match(wrongOrigin.error, /sem publicação autorizada/i);
+    const wrongTab = await h.request(action, {items: [reelItem], tabId: 123}, panelSender);
+    assert.match(wrongTab.error, /sem publicação autorizada/i);
+  }
+  assert.equal(h.processorMessages.length, 0);
+  assert.equal(h.downloads.length, 0);
+});
+
+test('DASH de Reel: falha antes da publicação usa MP4 do mesmo post e mantém destino, duração e contagem', async () => {
+  const h = harness();
+  h.context.chrome.tabs.get = async () => ({url: reelSender.url});
+  const queued = await h.request('enqueue', {items: [reelItem], tabId: 123, outputFormat: 'quicktime',
+    destination: {mode: 'folder', token: destination.token, folder: destination.folder}}, panelSender);
+  assert.equal(queued.ok, true, queued.error);
+  const first = h.processorMessages.find(message => message.action === 'start');
+  assert.equal(first.item.format, 'instagram-dash');
+  await h.request('stream-error', {token: first.token, error: 'A origem entregou somente parte da mídia.'});
+  const starts = h.processorMessages.filter(message => message.action === 'start');
+  assert.equal(starts.length, 2);
+  const fallback = starts[1].item;
+  assert.equal(fallback.url, reelItem.fallbackUrl);
+  assert.equal(fallback.id, reelItem.fallbackId);
+  assert.equal(fallback.width, 720);
+  assert.equal(fallback.height, 1280);
+  assert.equal(fallback.duration, 48);
+  assert.equal(fallback.expectedAudio, true);
+  assert.equal(fallback.destination.token, destination.token);
+  assert.equal(fallback.expectedCaptureWidth, undefined);
+  const state = await h.request('status');
+  assert.equal(state.job.total, 1);
+  assert.equal(state.job.done, 0);
+  assert.equal(state.job.failed, 0);
+  assert.match(state.job.lastFallback, /MP4 direto/);
+  assert.equal(h.downloads.length, 0);
+});
+
+test('DASH de Reel: proteção, falta de autorização ou cancelamento não iniciam a alternativa MP4', async () => {
+  for (const error of ['Este vídeo usa proteção de mídia.', 'O site recusou o acesso à mídia (HTTP 401).', 'Processamento cancelado.']) {
+    const h = harness();
+    h.context.chrome.tabs.get = async () => ({url: reelSender.url});
+    const queued = await h.request('enqueue', {items: [reelItem], tabId: 123, outputFormat: 'quicktime',
+      destination: {mode: 'folder', token: destination.token, folder: destination.folder}}, panelSender);
+    assert.equal(queued.ok, true, queued.error);
+    const first = h.processorMessages.find(message => message.action === 'start');
+    await h.request('stream-error', {token: first.token, error});
+    const state = await h.request('status');
+    assert.equal(h.processorMessages.filter(message => message.action === 'start').length, 1);
+    assert.equal(state.job.failed, 1);
+    assert.equal(state.job.done, 0);
+    assert.equal(h.downloads.length, 0);
+  }
+});

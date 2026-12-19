@@ -624,7 +624,7 @@ async function pump(job){if(legacyFolderQueue(job)){await stopLegacyFolderQueue(
      await launchBrowserDownload(job,filename,item.url,true);
      return;
     }
-    if(item.useNative){
+    if(item.useNative&&item.format!=='instagram-dash'){
      if(/(^|\.)(instagram\.com|x\.com|twitter\.com|reddit\.com)$/i.test(item.site||''))throw Error('O auxiliar está disponível para mídias da web geral; use o processamento no navegador neste site.');
      if(!['quicktime','mp4','webm','mkv','original','mp3','m4a'].includes(item.output))throw Error('No auxiliar, escolha MP4, WebM, MKV, MP3 ou M4A.');
      const token=crypto.randomUUID();
@@ -652,7 +652,7 @@ async function pump(job){if(legacyFolderQueue(job)){await stopLegacyFolderQueue(
      port.postMessage({id:token,action:'start',tracks:resolved.tracks,output:item.output,filename,destination:item.destination?.token,category:MediaCore.filename(item,index).split('/')[1],expectedDuration:item.duration||null,expectAudio:typeof item.expectedAudio==='boolean'?item.expectedAudio:null});
      return;
     }
-    const token=crypto.randomUUID();if(!['hls','dash'].includes(item.format))item.format='convert';job.current={token,item,index,stageId,phase:'Preparando vídeo',completed:0,total:0};await save(job);await ensureProcessor();const {preferredVideoQuality}=await chrome.storage.local.get(['preferredVideoQuality']);const result=await processor({action:'start',token,item:{...item,preferredVideoQuality}});if(result?.error)throw Error(result.error);return;
+    const token=crypto.randomUUID();if(!['hls','dash','instagram-dash'].includes(item.format))item.format='convert';job.current={token,item,index,stageId,phase:'Preparando vídeo',completed:0,total:0};await save(job);await ensureProcessor();const {preferredVideoQuality}=await chrome.storage.local.get(['preferredVideoQuality']);const result=await processor({action:'start',token,item:{...item,preferredVideoQuality}});if(result?.error)throw Error(result.error);return;
    }
    job.current={item,index,stageId,phase:item.destination?.mode==='ask'?'Escolha onde salvar':'Iniciando download'};
    if(item.kind==='image'&&stageId&&typeof fetch==='function'&&chrome.runtime.connectNative){
@@ -718,6 +718,28 @@ async function confirmBrowser(currentJob){
    }
 }
 async function handle(req,sender){
+ if(['download','enqueue'].includes(req.action)){
+  if((req.items||[]).some(item=>item.format==='instagram-dash')){
+   const fromPanel=sender.url?.startsWith(chrome.runtime.getURL(''));
+   const activeTab=fromPanel&&Number.isInteger(req.tabId)?await chrome.tabs.get(req.tabId):null;
+   const origin=new URL(activeTab?.url||sender.url||sender.tab?.url||'about:blank');
+   if((!fromPanel&&(!sender.tab?.id||sender.frameId!==0))||origin.origin!=='https://www.instagram.com')throw Error('Fonte DASH do Instagram sem publicação autorizada.');
+   for(const item of req.items.filter(item=>item.format==='instagram-dash')){
+    const post=new URL(item.postUrl||'about:blank');
+    const fallback=new URL(item.fallbackUrl||'about:blank');
+    if(fallback.protocol!=='https:'||fallback.username||fallback.password||fallback.port||fallback.hash||
+       !/(^|\.)(cdninstagram\.com|fbcdn\.net|instagram\.com)$/i.test(fallback.hostname)||!/\.mp4$/i.test(fallback.pathname)||
+       [...fallback.searchParams.keys()].some(key=>/^(range|bytestart|byteend)$/i.test(key))||
+       item.url!==item.instagramDashTracks?.[0]?.url||!item.fallbackId)throw Error('Alternativa DASH do Reel inválida.');
+    const standalone=origin.pathname.match(/^\/reels?\/([A-Za-z0-9_-]+)\/?$/);
+    if(standalone&&standalone[1]!==item.post)throw Error('Fonte DASH desvinculada do Reel.');
+    if(fromPanel&&!standalone)throw Error('Abra o Reel para confirmar a fonte DASH.');
+    if(post.origin!==origin.origin||!/^\/reels?\/[A-Za-z0-9_-]+\/?$/.test(post.pathname)||
+       !/^\/reels?(?:\/|$)/.test(origin.pathname)&&!/^\/[A-Za-z0-9._]+\/reels\/?$/.test(origin.pathname)||
+       !post.pathname.includes('/'+item.post+'/'))throw Error('Fonte DASH desvinculada do Reel.');
+   }
+  }
+ }
  if(['retry-current','retry-failed','revalidate-player'].includes(req.action)){
   if(!sender.url?.startsWith(chrome.runtime.getURL('')))throw Error('Abra o painel.');
   if(req.action==='revalidate-player'){
@@ -1080,7 +1102,19 @@ async function handle(req,sender){
  if(req.action==='mse-abort'){if(job?.current?.token===req.token){if(job.current.stream)return handle({...req,action:'cancel',internalAbort:true},sender);if(job.current.id)try{await chrome.downloads.cancel(job.current.id);}catch{}await processor({action:'cancel',token:req.token}).catch(()=>{});await recordTransfer(job.current.item,'cancelled',{error:'Captura cancelada.'});job.current=null;job.status='cancelled';await save(job);}return{ok:true};}
  if(req.action==='stream-progress'){if(job?.current?.token===req.token){Object.assign(job.current,{phase:req.phase,completed:req.completed,total:req.total});await save(job);}return{ok:true};}
  if(req.action==='stream-ready'){if(job?.current?.token!==req.token||job.status==='cancelled'){await processor({action:'release',token:req.token}).catch(()=>{});return{ok:true};}job.current.extension=req.extension;job.current.inspection=req.inspection;if(job.status==='paused'){job.current.blobUrl=req.blobUrl;job.current.phase='Pronto para salvar';await save(job);}else await saveProcessed(job,req.blobUrl);return{ok:true};}
- if(req.action==='stream-error'){if(job?.current?.token===req.token){await rememberFailure(job,job.current.item);job.errors.push(req.error);job.failed++;await recordTransfer(job.current.item,'failed',{error:req.error});job.current=null;if(job.status==='running')await pump(job);else await save(job);}return{ok:true};}
+ if(req.action==='stream-error'){if(job?.current?.token===req.token){
+  const item=job.current.item;
+  if(item.format==='instagram-dash'&&job.status==='running'&&item.fallbackId&&MediaCore.absolute(item.fallbackUrl)&&
+   !/proteg|prote[çc]|cancel|interromp|HTTP 401/i.test(req.error||'')){
+   const {instagramDashTracks,expectedCaptureWidth,expectedCaptureHeight,fallbackWidth,fallbackHeight,fallbackUrl,fallbackId,reason,...direct}=item;
+   job.lastFallback='A versão de maior resolução não pôde ser confirmada. MP4 direto selecionado.';
+   await recordTransfer(item,'failed',{error:'Versão DASH não confirmada; tentando MP4 direto.'});
+   job.items[job.current.index]={...direct,url:fallbackUrl,id:fallbackId,width:fallbackWidth,height:fallbackHeight,format:'direct',mp4Direct:true,useNative:false};
+   job.next=job.current.index;job.current=null;
+   await processor({action:'release',token:req.token}).catch(()=>{});
+   await pump(job);return {ok:true};
+  }
+  await rememberFailure(job,job.current.item);job.errors.push(req.error);job.failed++;await recordTransfer(job.current.item,'failed',{error:req.error});job.current=null;if(job.status==='running')await pump(job);else await save(job);}return{ok:true};}
  if(req.action==='enqueue'){
   if(!job || !['running','paused'].includes(job.status))return handle({...req,action:'download'},sender);
   if(!req.outputFormat){const {preferredVideoFormat}=await chrome.storage.local.get('preferredVideoFormat');if(['quicktime','mp4','webm','mkv','original','mp3','m4a','audio-original'].includes(preferredVideoFormat))req={...req,defaultOutput:preferredVideoFormat};}

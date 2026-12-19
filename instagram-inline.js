@@ -35,7 +35,8 @@
  }
  async function preferReelCapture(el,direct,info,current,onFallback=()=>{}){
   const source=el.currentSrc||el.src;
-  const pixels=el.videoWidth*el.videoHeight;
+  const width=el.videoWidth,height=el.videoHeight;
+  const pixels=width*height;
   if(!/^blob:/.test(source)||!direct.width||!direct.height||pixels<=direct.width*direct.height)return false;
   const {preferredVideoQuality='max'}=await chrome.storage.local.get('preferredVideoQuality');
   if(preferredVideoQuality!=='max'&&Math.min(el.videoWidth,el.videoHeight)>Number(preferredVideoQuality))return false;
@@ -44,29 +45,64 @@
   };
   validate();
   let snapshot;
-  try{snapshot=await MediaCapture.snapshot(el);}
-  catch(error){validate();onFallback(error.message);return false;}
+  try{snapshot=await MediaCapture.waitForSnapshot(el,()=>false,
+   ()=>toast('Aguardando todos os trechos do Reel na resolução do player…'),validate);}
+  catch(error){
+   validate();
+   if(/proteção/i.test(String(error.message)))throw error;
+   onFallback(error.message);return false;
+  }
   validate();
-  if(!snapshot||snapshot.blob!==source||el.videoWidth*el.videoHeight!==pixels){
+  if(!snapshot||snapshot.blob!==source||el.videoWidth!==width||el.videoHeight!==height){
    onFallback('A resolução ou a fonte mudou durante a identificação.');
    return false;
   }
   const output=await MediaInline.preferredOutput?.()||'original';
   validate();
-  await MediaCapture.download(el,{...info,site:'instagram.com'},output,true,()=>false,null,
-   ()=>toast('Processando o Reel na resolução do player…'),validate,snapshot);
+  try{
+   await MediaCapture.download(el,{...info,site:'instagram.com',expectedCaptureWidth:width,expectedCaptureHeight:height},output,true,()=>false,null,
+    ()=>toast('Processando o Reel na resolução do player…'),validate,snapshot);
+  }catch(error){
+   validate();
+   if(!String(error.message).includes('A resolução do Reel capturado'))throw error;
+   onFallback(error.message);return false;
+  }
   toast('Reel salvo a partir do player.');
   return true;
+ }
+ function reelDashCandidate(direct,dashManifest,preferredVideoQuality){
+  if(!dashManifest)return null;
+  if(/ContentProtection\b/i.test(dashManifest))throw Error('Este vídeo usa proteção de mídia.');
+  const dash=C.instagramDashManifest?.(dashManifest,preferredVideoQuality);
+  if(dash?.protected)throw Error('Este vídeo usa proteção de mídia.');
+  if(!dash||dash.width*dash.height<=direct.width*direct.height)return null;
+  return {...direct,url:dash.tracks[0].url,format:'instagram-dash',mp4Direct:false,
+   fallbackUrl:direct.url,fallbackId:direct.id,id:direct.id+':dash:'+dash.width+'x'+dash.height,
+   fallbackWidth:direct.width,fallbackHeight:direct.height,width:dash.width,height:dash.height,
+   instagramDashTracks:dash.tracks,expectedAudio:dash.expectedAudio,duration:dash.duration,
+   expectedCaptureWidth:dash.width,expectedCaptureHeight:dash.height,
+   reason:'DASH de maior resolução; MP4 direto como alternativa.'};
  }
  async function currentMedia(el,info,ensureCurrent,reel=false){
   if(el.tagName==='VIDEO'&&el.mediaKeys)throw Error('Este vídeo usa proteção de mídia.');
   if(info.post&&ensureCurrent()){
-   const full=embeddedCarousels().get(info.post);
+   const full=embeddedCarousels(document,reel).get(info.post);
    if(full?.length===1&&full[0].kind==='video'&&ensureCurrent()){
     let captureReason='';
+    const {dashManifest,...direct}=full[0];
+    if(reel&&dashManifest){
+     const {preferredVideoQuality='max'}=await chrome.storage.local.get('preferredVideoQuality');
+     const dash=reelDashCandidate({...direct,id:'instagram:'+info.post+':'+C.key(direct.url)},dashManifest,preferredVideoQuality);
+     if(dash){
+      if(!ensureCurrent()||el.mediaKeys)throw Error(MediaInline.retry);
+      await enqueue([{...dash,...info}]);
+      toast('Reel em '+Math.min(dash.width,dash.height)+'p enfileirado; alternativa MP4 se a fonte não estiver disponível.');
+      return;
+     }
+    }
     if(reel&&await preferReelCapture(el,full[0],info,ensureCurrent,reason=>{captureReason=reason;}))return;
     if(!ensureCurrent())throw Error(MediaInline.retry);
-    await enqueue([{...full[0],...info,id:'instagram:'+info.post+':'+C.key(full[0].url)}]);
+    await enqueue([{...direct,...info,id:'instagram:'+info.post+':'+C.key(direct.url)}]);
     if(captureReason)toast('MP4 direto de '+Math.min(full[0].width,full[0].height)+'p enfileirado. '+captureReason);
     return;
    }
@@ -156,7 +192,7 @@
    current.mediaPosition===binding.mediaPosition&&current.slideSignature===binding.slideSignature;
  }
  // Only inspect JSON already embedded by Instagram. Never follow arbitrary links.
- function embeddedCarousels(rootDocument=document){
+ function embeddedCarousels(rootDocument=document,includeDash=false){
   const posts=new Map();
   if(/^\/(direct|accounts)(\/|$)/.test(location.pathname))return posts;
   let chars=6000000,nodes=80000;
@@ -184,7 +220,15 @@
     if(typeof code==='string'&&code&&!children&&!obj.carousel_media_count&&!obj.edge_sidecar_to_children&&
        !obj.is_drm_protected&&!obj.drm_info&&obj.media_type!==8){
      const single=embeddedChild(obj),previous=posts.get(code);
-     if(single&&(!previous||previous.length===1&&previous[0].kind==='image'&&single.kind==='video'))posts.set(code,[single]);
+     if(single){
+      const prev=previous?.length===1?previous[0]:null;
+      if(includeDash&&single.kind==='video'&&typeof obj.video_dash_manifest==='string'&&obj.video_dash_manifest.length<=1000000)
+       single.dashManifest=obj.video_dash_manifest;
+      if(!previous||(prev&&(prev.kind==='image'&&single.kind==='video'||prev.kind===single.kind&&single.width*single.height>prev.width*prev.height))){
+       if(includeDash&&prev?.dashManifest&&!single.dashManifest&&single.kind==='video')single.dashManifest=prev.dashManifest;
+       posts.set(code,[single]);
+      }else if(includeDash&&prev?.kind==='video'&&single.dashManifest&&!prev.dashManifest)prev.dashManifest=single.dashManifest;
+     }
     }
     for(const value of Object.values(obj))if(value&&typeof value==='object')stack.push(value);
    }
@@ -250,7 +294,7 @@
    let style;try{style=getComputedStyle(el);}catch{}
    return style?.display!=='none'&&style?.visibility!=='hidden'&&style?.opacity!=='0';
   });
-  const indexByPost=embeddedCarousels();
+  const indexByPost=embeddedCarousels(document,!!reel);
   if(!dialog&&collectionPath()){
    // A single article can wrap the entire saved grid. Resolve each card independently.
    scopes.length=0;
@@ -272,7 +316,19 @@
    const info=reelOwnsScope&&reel.info?.post?reel.info:postInfo(scope),videos=[...scope.querySelectorAll('video')].filter(video=>!video.mediaKeys);
    if(!info.post||!info.postUrl){for(const video of videos)pending.push({id:'instagram-video',reason:'Vídeo visível sem link de publicação confirmado.'});continue;}
    const embedded=linkedChildren(indexByPost,scope,info);
-   if(embedded){items.push(...embedded);continue;}
+   if(embedded){
+    const {preferredVideoQuality='max'}=reelOwnsScope&&embedded.length===1&&embedded[0].dashManifest
+     ?await chrome.storage.local.get('preferredVideoQuality'):{};
+    for(const {dashManifest,...item} of embedded){
+     if(reelOwnsScope&&embedded.length===1&&(reel.video?.mediaKeys||/ContentProtection\b/i.test(dashManifest||''))){
+      pending.push({id:info.post,reason:'Este vídeo usa proteção de mídia.'});continue;
+     }
+     const dash=reelOwnsScope&&embedded.length===1&&publication(location.pathname)?.post===info.post
+      ?reelDashCandidate(item,dashManifest,preferredVideoQuality):null;
+     items.push(dash||item);
+    }
+    continue;
+   }
    const elements=storyRoute&&story?[story]:reelOwnsScope&&reel.video?[reel.video]:exposedCarouselElements(scope).length?exposedCarouselElements(scope):withoutPosters(exposedElements(scope)),signature=slideKey(scope);
    const startCount=items.length;
    for(const [index,el] of elements.entries()){

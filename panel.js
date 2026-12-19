@@ -366,7 +366,7 @@ function renderState(){
   :'';
  const active=job&&['running','paused'].includes(job.status);$('download').disabled=!!active;$('download-as').disabled=!!active;$('download-pause').disabled=!active||awaitingFallback;$('cancel-download').disabled=!active;$('download-pause').textContent=awaitingFallback?'Aguardando escolha':job?.status==='paused'?'Retomar fila':'Pausar fila';
  const processed=(job?.done||0)+(job?.failed||0),total=job?.total||0;setProgress($('download-progress'),total?100*processed/total:0,false);$('download-count').textContent=total?`${processed} / ${total}`:'—';
- const labels={running:'Baixando',paused:awaitingFallback?'Aguardando sua decisão':'Fila pausada',cancelled:'Fila cancelada',finished:'Fila finalizada'};$('download-state').textContent=job?`${labels[job.status]||job.status} · ${job.done} concluído(s), ${job.failed} falha(s).`:'Nenhuma fila ativa.';
+ const labels={running:'Baixando',paused:awaitingFallback?'Aguardando sua decisão':'Fila pausada',cancelled:'Fila cancelada',finished:'Fila finalizada'};$('download-state').textContent=job?`${labels[job.status]||job.status} · ${job.done} concluído(s), ${job.failed} falha(s).${job.lastFallback?' '+job.lastFallback:''}`:'Nenhuma fila ativa.';
  let current=job?.current;const inspection=current?.inspection||job?.lastInspection;
  $('file-state').textContent=current?(current.total>0?`${current.phase}: ${current.completed||0} / ${current.total}`:(current.totalBytes>0?`${current.phase}: ${Math.round((current.bytes||0)*100/current.totalBytes)}%`:`${current.phase||'Processando'}…`)) : inspection?`Último arquivo: ${inspection.video?'vídeo · ':''}${inspection.audio?'áudio presente':inspection.audioExpected==='unknown'?'áudio não identificado na origem':'sem áudio'}${Number.isFinite(inspection.duration)?` · ${Math.round(inspection.duration)} s`:''}`:'';
 }
@@ -737,7 +737,7 @@ async function downloadMedia(chosen,quick=false,again=false,destination){
   }
    }
    verifyPage();
-   const result=await askWorker(captures.length||quick?'enqueue':'download',{items:directItems,skip:again?false:$('skip').checked,outputFormat:$('video-format').value,useNative:!quick&&$('use-native').checked,destination});
+   const result=await askWorker(captures.length||quick?'enqueue':'download',{items:directItems,tabId:batchTab,skip:again?false:$('skip').checked,outputFormat:$('video-format').value,useNative:!quick&&$('use-native').checked,destination});
    count+=result?.count??directItems.length;
   }catch(error){for(const item of directItems)rejected.push({id:item.id,reason:error.message});}
  }

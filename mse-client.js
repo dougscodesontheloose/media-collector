@@ -62,5 +62,5 @@
   }
   throw Error('O player ainda não disponibilizou o vídeo. Inicie a reprodução neste post e tente novamente.');
  }
- globalThis.MediaCapture={snapshot,download,findPlayer,startPlayer};
+ globalThis.MediaCapture={snapshot,waitForSnapshot,download,findPlayer,startPlayer};
 })();
