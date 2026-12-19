@@ -456,3 +456,28 @@ test('Instagram MSE usa o destino pontual da aba e rejeita autorizações vencid
   assert.equal(h.db.job.current.item.grant,undefined);
  }
 });
+
+test('DASH do Reel preserva a pasta e identidade da alternativa MP4 após falha anterior à gravação',async()=>{
+ const s=harness({destination:{mode:'browser'}});
+ const processorCalls=[];
+ vm.runInContext('ensureProcessor=async()=>{};processor=async msg=>{processorCalls.push(msg);return {ok:true};}',Object.assign(s.context,{processorCalls}));
+ const sender={url:'https://www.instagram.com/reel/POST123/',tab:{id:7},frameId:0};
+ const direct=directVideo('fallback');
+ const item={...direct,id:'hd-post',postUrl:sender.url,url:'https://synthetic.cdninstagram.com/hd.mp4',format:'instagram-dash',fallbackUrl:direct.url,fallbackId:direct.id,fallbackWidth:720,fallbackHeight:1280,
+  width:1080,height:1920,expectedCaptureWidth:1080,expectedCaptureHeight:1920,instagramDashTracks:[{kind:'video',url:'https://synthetic.cdninstagram.com/hd.mp4'}]};
+ const wrong=await s.request('download',{items:[item]},{...sender,url:'https://www.instagram.com/reel/OTHER/'});
+ assert.match(wrong.error,/desvinculada/);
+ const start=await s.request('enqueue',{items:[item]},sender);
+ assert.equal(start.ok,true);assert.equal(processorCalls[0].item.format,'instagram-dash');
+ const {job}=await s.request('status');
+ assert.equal(job.current.item.id,'hd-post');
+ await s.request('stream-error',{token:job.current.token,error:'A origem entregou somente parte da mídia.'});
+ const updated=(await s.request('status')).job;
+ assert.equal(updated.current.item.id,direct.id);
+ assert.equal(updated.current.item.url,direct.url);
+ assert.equal(updated.current.item.width,720);
+ assert.deepEqual(updated.current.item.destination,job.current.item.destination);
+ assert.match(updated.lastFallback,/MP4/);
+ assert.equal(updated.failed,0);
+ assert.equal(s.downloads.length,1);
+});

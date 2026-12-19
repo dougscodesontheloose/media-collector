@@ -175,6 +175,125 @@
     const within = known.filter(option => Number(option.height) <= limit);
     return [...(within.length ? within : known)].sort((a,b) => within.length ? Number(b.height)-Number(a.height) : Number(a.height)-Number(b.height))[0];
   }
-  root.MediaCore = {absolute, candidates, bestSource, responsiveCandidates, imageExtension, responseExtension, responseFilename, key, clean, extension, sourceFolder, basename, filename, visible, webEligible, isYouTubePreview, preferredQuality};
+  // Instagram embeds a static, single-period MPD in the selected publication.
+  // Only accept complete CDN file representations, never reinterpret segment URLs.
+  function instagramDashManifest(xml, preference = 'max') {
+    if (typeof xml !== 'string' || !xml || xml.length > 2 * 1024 * 1024) return null;
+    if (/<(?:[\w.-]+:)?(?:ContentProtection|pssh)\b/i.test(xml)) return {protected: true};
+    if (/<!DOCTYPE|<!ENTITY/i.test(xml)) return null;
+    let Parser = root.DOMParser;
+    if (!Parser && typeof require === 'function') {
+      try { Parser = require('@xmldom/xmldom').DOMParser; } catch { return null; }
+    }
+    if (!Parser) return null;
+    let malformed = false, document;
+    try {
+      const parser = root.DOMParser ? new Parser() : new Parser({errorHandler: {
+        warning() { malformed = true; }, error() { malformed = true; }, fatalError() { malformed = true; }
+      }});
+      document = parser.parseFromString(xml, 'application/xml');
+    } catch { return null; }
+    const mpd = document?.documentElement;
+    if (malformed || mpd?.localName !== 'MPD' || !['', 'urn:mpeg:dash:schema:mpd:2011'].includes(mpd.namespaceURI || '')) return null;
+    const attr = (node, key) => node?.getAttribute(key) || '';
+    const children = (node, name) => Array.from(node?.childNodes || []).filter(child =>
+      child.nodeType === 1 && child.localName === name && child.namespaceURI === mpd.namespaceURI);
+    const single = (node, name) => {
+      const matches = children(node, name);
+      return matches.length === 1 ? matches[0] : null;
+    };
+    const elements = Array.from(document.getElementsByTagName('*'));
+    if (elements.some(element => ['parsererror', 'SegmentTemplate', 'SegmentList'].includes(element.localName) ||
+      Array.from(element.attributes || []).some(attribute => ['href', 'base'].includes(attribute.localName) &&
+        ['http://www.w3.org/1999/xlink', 'http://www.w3.org/XML/1998/namespace'].includes(attribute.namespaceURI)))) return null;
+    if (attr(mpd, 'type') && attr(mpd, 'type') !== 'static') return null;
+    const period = single(mpd, 'Period');
+    if (!period) return null;
+    // An absent start means zero in a single static period.
+    const start = attr(period, 'start');
+    if (start && !/^PT(?:0H)?(?:0M)?(?:0(?:\.0+)?S)?$/.test(start)) return null;
+    const rawDuration = attr(mpd, 'mediaPresentationDuration') || attr(period, 'duration');
+    const durationMatch = /^PT(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?$/.exec(rawDuration);
+    const duration = durationMatch && Number(durationMatch[1] || 0) * 3600 +
+      Number(durationMatch[2] || 0) * 60 + Number(durationMatch[3] || 0);
+    if (!Number.isFinite(duration) || duration <= 0) return null;
+    if ([mpd, period].some(node => children(node, 'BaseURL').length || children(node, 'SegmentBase').length)) return null;
+
+    const validRange = range => {
+      const match = /^(\d+)-(\d+)$/.exec(range);
+      return !!match && match.slice(1).every(value => Number.isSafeInteger(Number(value))) && Number(match[1]) <= Number(match[2]);
+    };
+    const safeTrackUrl = value => {
+      let url;
+      try { url = new URL(value); } catch { return null; }
+      if (url.protocol !== 'https:' || url.username || url.password || url.port || url.hash ||
+        !/(^|\.)(?:cdninstagram\.com|fbcdn\.net)$/i.test(url.hostname) ||
+        !/\.mp4$/i.test(url.pathname) || Array.from(url.searchParams.keys()).some(key => /^(?:range|bytestart|byteend)$/i.test(key))) return null;
+      return url.href;
+    };
+    const positive = (value, max = Number.MAX_SAFE_INTEGER) => {
+      const number = Number(value);
+      return Number.isSafeInteger(number) && number > 0 && number <= max ? number : 0;
+    };
+    const videos = [], audios = [];
+    const sets = children(period, 'AdaptationSet');
+    if (!sets.length || sets.length > 16 ||
+      elements.filter(element => element.localName === 'Period').length !== 1 ||
+      elements.filter(element => element.localName === 'AdaptationSet').length !== sets.length ||
+      elements.filter(element => element.localName === 'Representation').length !==
+        sets.reduce((count, set) => count + children(set, 'Representation').length, 0)) return null;
+    for (const set of sets) {
+      const representations = children(set, 'Representation');
+      if (representations.length > 32 || children(set, 'BaseURL').length) return null;
+      for (const representation of representations) {
+        const mime = attr(representation, 'mimeType') || attr(set, 'mimeType');
+        if (!['video/mp4', 'audio/mp4'].includes(mime)) continue;
+        const kind = mime.split('/')[0];
+        const declaredKind = attr(representation, 'contentType') || attr(set, 'contentType');
+        if (declaredKind && declaredKind !== kind) return null;
+        const baseUrl = single(representation, 'BaseURL');
+        if (!baseUrl || Array.from(baseUrl.childNodes || []).some(child => child.nodeType === 1)) continue;
+        const url = safeTrackUrl(baseUrl.textContent.trim());
+        if (children(representation, 'SegmentBase').length > 1 || children(set, 'SegmentBase').length > 1) continue;
+        const segmentBase = single(representation, 'SegmentBase') || single(set, 'SegmentBase');
+        const initialization = single(segmentBase, 'Initialization');
+        if (!url || !segmentBase || !validRange(attr(segmentBase, 'indexRange')) ||
+          !initialization || attr(initialization, 'sourceURL') || !validRange(attr(initialization, 'range')) ||
+          !attr(initialization, 'range').startsWith('0-')) continue;
+        const codec = attr(representation, 'codecs') || attr(set, 'codecs');
+        if (kind === 'video' ? !/^(?:avc[13]|hev1|hvc1|vp0?[89]|av01)(?:\.|$)/i.test(codec) : !/^mp4a(?:\.|$)/i.test(codec)) continue;
+        const bandwidth = positive(attr(representation, 'bandwidth')) || positive(attr(set, 'bandwidth'));
+        if (kind === 'video') {
+          const width = positive(attr(representation, 'width') || attr(set, 'width'), 8192);
+          const height = positive(attr(representation, 'height') || attr(set, 'height'), 8192);
+          if (width && height) videos.push({url, kind, width, height, bandwidth});
+        } else {
+          audios.push({url, kind, bandwidth});
+        }
+      }
+    }
+    if (!videos.length) return null;
+    const hasAudio = sets.some(set => attr(set, 'mimeType') === 'audio/mp4' || attr(set, 'contentType') === 'audio' ||
+      children(set, 'Representation').some(rep => /^audio\//i.test(attr(rep, 'mimeType')) || attr(rep, 'contentType') === 'audio'));
+    if (hasAudio && !audios.length) return null;
+    const shortEdge = track => Math.min(track.width, track.height);
+    const limit = Number(preference);
+    const suitable = Number.isFinite(limit) && limit > 0 ? videos.filter(track => shortEdge(track) <= limit) : videos;
+    const descending = suitable.length > 0;
+    const candidates = descending ? suitable : videos;
+    const video = [...candidates].sort((a,b) =>
+      (descending ? shortEdge(b) - shortEdge(a) : shortEdge(a) - shortEdge(b)) ||
+      (b.width * b.height - a.width * a.height) || b.bandwidth - a.bandwidth)[0];
+    const audio = [...audios].sort((a,b) => b.bandwidth - a.bandwidth)[0];
+    const {bandwidth: _videoBandwidth, ...videoTrack} = video;
+    const tracks = [videoTrack];
+    if (audio) {
+      const {bandwidth: _audioBandwidth, ...audioTrack} = audio;
+      if (audioTrack.url === videoTrack.url) return null;
+      tracks.push(audioTrack);
+    }
+    return {tracks, width: video.width, height: video.height, expectedAudio: !!audio, duration};
+  }
+  root.MediaCore = {absolute, candidates, bestSource, responsiveCandidates, imageExtension, responseExtension, responseFilename, key, clean, extension, sourceFolder, basename, filename, visible, webEligible, isYouTubePreview, preferredQuality, instagramDashManifest};
   if (typeof module !== 'undefined') module.exports = root.MediaCore;
 })(globalThis);

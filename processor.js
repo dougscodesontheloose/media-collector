@@ -8,7 +8,7 @@ const audioOutputs = new Set(['mp3','m4a','audio-original']);
 // ffprobe in the bundled wasm may return a nonzero code even when it writes JSON.
 // Treat a parseable report as authoritative, and fail if required fields are absent.
 async function probe(ffmpeg, input, report) {
- await ffmpeg.ffprobe(['-v','error','-show_entries','format=duration,format_name:stream=codec_type,codec_name,duration,pix_fmt','-of','json',input,'-o',report]);
+ await ffmpeg.ffprobe(['-v','error','-show_entries','format=duration,format_name:stream=codec_type,codec_name,duration,pix_fmt,width,height','-of','json',input,'-o',report]);
  try {
   const result=JSON.parse(await ffmpeg.readFile(report,'utf8'));
   if(!Array.isArray(result.streams))throw Error('missing streams');
@@ -18,6 +18,13 @@ async function probe(ffmpeg, input, report) {
 function sourceDuration(report) {
  const values=[report.format?.duration,...report.streams.map(stream=>stream.duration)].map(Number).filter(value=>Number.isFinite(value)&&value>0);
  return values.length?Math.max(...values):null;
+}
+function verifyCaptureResolution(item, streams) {
+ const width=item.expectedCaptureWidth,height=item.expectedCaptureHeight;
+ if(!['mse','instagram-dash'].includes(item.format)||!Number.isSafeInteger(width)||!Number.isSafeInteger(height)||width<=0||height<=0)return;
+ const video=streams.find(stream=>stream.codec_type==='video');
+ if(!video||video.width<width||video.height<height||!Number.isFinite(video.width)||!Number.isFinite(video.height))
+  throw Error('A resolução do Reel capturado não corresponde à resolução identificada no player.');
 }
 function outputSpec(task, inputs) {
  const mode=task.item.output||'mp4',audioOnly=audioOutputs.has(mode);
@@ -56,6 +63,18 @@ function outputSpec(task, inputs) {
  return {extension:'mp4',mime:'video/mp4',audioOnly:false,codec:['-c:v','libx264','-preset','ultrafast','-c:a','aac']};
 }
 async function resolveTracks(item) {
+ if(item.format==='instagram-dash'){
+  const tracks=item.instagramDashTracks;
+  if(!Array.isArray(tracks)||tracks.length<1||tracks.length>2||tracks[0]?.kind!=='video'||tracks.length===2&&tracks[1]?.kind!=='audio')
+   throw Error('Faixas DASH do Reel inválidas.');
+  return tracks.map(track=>{
+   const url=new URL(track.url);
+   if(url.protocol!=='https:'||url.username||url.password||url.port||url.hash||
+      !/(^|\.)(cdninstagram\.com|fbcdn\.net)$/i.test(url.hostname)||!/\.mp4$/i.test(url.pathname)||
+      [...url.searchParams.keys()].some(key=>/^(range|bytestart|byteend)$/i.test(key)))throw Error('Endereço DASH do Reel inválido.');
+   return [{url:url.href}];
+  });
+ }
  if (!['hls','dash'].includes(item.format)) return [[{url:item.url}]];
  let selected=item.quality;
  if (selected===undefined || selected===null) {
@@ -99,6 +118,14 @@ async function run(task){
   const reports=[];
   for(let i=0;i<files.length;i++)reports.push(await probe(task.ffmpeg,`input${i}`,`source${i}.json`));
   const spec=outputSpec(task,reports),sources=reports.flatMap(report=>report.streams);
+  verifyCaptureResolution(task.item,sources);
+  if(task.item.format==='instagram-dash'){
+   const duration=task.item.duration;
+   if(!(Number.isFinite(duration)&&duration>0)||reports.some(report=>{
+    const actual=sourceDuration(report);
+    return !actual||Math.abs(actual-duration)>Math.max(.75,duration*.05);
+   }))throw Error('A duração de uma faixa DASH não corresponde à mídia identificada.');
+  }
   const sourceAudio=sources.some(stream=>stream.codec_type==='audio');
   if(task.item.expectedAudio===true&&!sourceAudio)throw Error('A faixa de áudio esperada não foi encontrada.');
   if(task.item.expectedAudio===false&&sourceAudio)throw Error('A fonte foi marcada sem áudio, mas contém uma faixa de áudio. Atualize a mídia e tente novamente.');
@@ -126,6 +153,7 @@ async function run(task){
   const result=await probe(task.ffmpeg,out,'output-probe.json');
   if(task.item.output==='quicktime'&&result.streams.some(s=>s.codec_type==='video'?(s.codec_name!=='h264'||s.pix_fmt!=='yuv420p'):s.codec_type==='audio'&&s.codec_name!=='aac'))
    throw Error('Não foi possível confirmar a compatibilidade do MP4 com QuickTime.');
+  if(!spec.audioOnly)verifyCaptureResolution(task.item,result.streams);
   const hasVideo=result.streams.some(stream=>stream.codec_type==='video');
   const hasAudio=result.streams.some(stream=>stream.codec_type==='audio');
   if(spec.audioOnly&&!hasAudio)throw Error('O arquivo de áudio não contém uma faixa de áudio verificável.');
@@ -135,7 +163,7 @@ async function run(task){
   const duration=sourceDuration(result);
   if(!duration)throw Error('Não foi possível verificar a duração do arquivo final.');
   const sourceLengths=reports.map(sourceDuration).filter(Boolean);
-  const expectedDuration=task.duration||(sourceLengths.length?Math.max(...sourceLengths):null);
+  const expectedDuration=task.duration||(task.item.format==='instagram-dash'&&task.item.duration)|| (sourceLengths.length?Math.max(...sourceLengths):null);
   if(expectedDuration&&Math.abs(duration-expectedDuration)>Math.max(.75,expectedDuration*.05))
    throw Error('A duração do arquivo não corresponde à mídia identificada.');
   await send({action:'stream-progress',token:task.token,phase:'Verificando arquivo',completed:0,total:0});
